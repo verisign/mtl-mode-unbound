@@ -174,6 +174,23 @@ struct mesh_area {
 	/** (extended stats) RRSIG rdata bytes in upstream responses, per algorithm */
 	long long rrsig_alg_bytes[UB_STATS_ALGO_NUM];
 
+	/** (extended stats) MTL signed-ladder check counters */
+	long long mtl_ladder_full;
+	long long mtl_ladder_cached;
+	long long mtl_ladder_inner;
+	long long mtl_ladder_inner_fail;
+	/** (extended stats) MTL condensed-signature check counters */
+	long long mtl_condensed_verify;
+	long long mtl_condensed_candidates;
+	long long mtl_condensed_fail;
+	/** (extended stats) MTL Merkle proof verification attempts */
+	long long mtl_proof_verify;
+	/** (extended stats) MTL message pre-scan counters */
+	long long mtl_preverify_scan;
+	long long mtl_preverify_carriers;
+	/** (extended stats) malformed MTL signature rejections */
+	long long mtl_parse_reject;
+
 	/** backup of query if other operations recurse and need the
 	 * network buffers */
 	struct sldns_buffer* qbuf_bak;

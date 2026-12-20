@@ -276,27 +276,32 @@ static void
 dump_ladder_entry(struct lruhash_entry* e, struct config_strlist_head* txt,
 	void* arg)
 {
-	char sid_text[64];
-	char digit[3]; 
+	char sid_text[129];
 	SERIESID sid;
 	MTL_INDEX index;
-	char signer_name[257];
+	char signer_name[511];
 	lock_rw_rdlock(&e->lock);
 
 	MTLLIB_BUFFER *cache_ladder = (MTLLIB_BUFFER *)e->data;
 	struct ladder_cache_key *cache_key = (struct ladder_cache_key *)e->key;
 	ladder_buffer_get_sid(cache_ladder, 16, &sid);
 	ladder_buffer_get_right_index(cache_ladder, 16, &index);
-	digit[2] = '\0';
 	sid_text[0] = '\0';
+	if(sid.length > sizeof(sid_text) / 2 - 1)
+		sid.length = (uint16_t)(sizeof(sid_text) / 2 - 1);
 	for(int i=0; i<sid.length; i++) {
 		sprintf(&sid_text[(i*2)], "%02x", sid.id[i] & 0xff);
 	}
 	signer_name[0] = '\0';
-	// cache_key.signer_name.labels, cache_key.signer_name.length
-	for(int i=0; i<cache_key->signer_name.length; i++) {
-		sprintf(&signer_name[(i*2)], "%02x", cache_key->signer_name.labels[i] & 0xff);
-	}	
+	{
+		size_t slen = cache_key->signer_name.length;
+		if(slen > sizeof(signer_name) / 2 - 1)
+			slen = sizeof(signer_name) / 2 - 1;
+		for(size_t i=0; i<slen; i++) {
+			sprintf(&signer_name[(i*2)], "%02x",
+				cache_key->signer_name.labels[i] & 0xff);
+		}
+	}
 	spool_txt_printf(txt, " Ladder - Size %-8ld    SID: %s Right Index: %-8ld   Signer Name: %s\n", mtllib_buffer_in_use(cache_ladder), sid_text, index, signer_name);
 
 

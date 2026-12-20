@@ -45,6 +45,7 @@
 
 #include <mtllib/mtl.h>
 #include <mtllib/mtllib_buffer.h>
+#include <mtllib/mtllib.h>
 #include <time.h>
 
 #include "util/storage/lruhash.h"
@@ -81,12 +82,51 @@ struct domain_name {
 /**
  * key for ip_ratelimit lookups, a source IP.
  */
+#define LADDER_CACHE_KEY_HASH_LEN 32
+#define LADDER_CACHE_TAIL_HASH_LEN 32
+
 struct ladder_cache_key {
 	/** key value */
 	SERIESID sid;
 	struct domain_name signer_name;
+	/** SHA-256 of the DNSKEY public key bytes that authenticated this ladder */
+	uint8_t key_hash[LADDER_CACHE_KEY_HASH_LEN];
+	/** SHA-256 of the complete signed ladder bytes */
+	uint8_t tail_hash[LADDER_CACHE_TAIL_HASH_LEN];
 	/** lruhash key entry */
 	struct lruhash_entry entry;
+};
+
+struct regional;
+
+/**
+ * Validation-message local copy of an authenticated signed ladder.
+ * Entries are allocated in the query region and remain available for the
+ * lifetime of the validation message, independent of global cache eviction.
+ */
+struct mtl_ladder_entry {
+	/** next entry in the query-local list */
+	struct mtl_ladder_entry* next;
+	/** SID of the ladder */
+	SERIESID sid;
+	/** canonical signer name */
+	struct domain_name signer_name;
+	/** SHA-256 of the DNSKEY public key bytes that authenticated this ladder */
+	uint8_t key_hash[LADDER_CACHE_KEY_HASH_LEN];
+	/** SHA-256 of the complete signed ladder bytes */
+	uint8_t tail_hash[LADDER_CACHE_TAIL_HASH_LEN];
+	/** length of the complete signed ladder */
+	size_t ladder_len;
+	/** complete signed ladder bytes */
+	uint8_t* ladder_data;
+};
+
+/**
+ * Query-local ladder list used while validating one response message.
+ */
+struct mtl_ladder_list {
+	/** first entry */
+	struct mtl_ladder_entry* head;
 };
 
 /********************************************
@@ -138,7 +178,7 @@ int ladder_buffer_get_sid(MTLLIB_BUFFER* ladder_buff, size_t hash_size, SERIESID
  * @return: true if the passed reference is updated,
  *          false if it is unchanged.
  */
-int ladder_cache_update(struct ladder_cache *l, MTLLIB_BUFFER* ladder_buff, size_t hash_size, struct domain_name *signer_name);
+int ladder_cache_update(struct ladder_cache *l, MTLLIB_BUFFER* ladder_buff, size_t hash_size, struct domain_name *signer_name, const uint8_t *key_hash);
 
 /**
  * Check to see if the ladder is currently in the ladder cache.
@@ -150,7 +190,7 @@ int ladder_cache_update(struct ladder_cache *l, MTLLIB_BUFFER* ladder_buff, size
  * @param hash_size: length in bytes of the hash (aka security parameter)
  * @return: true if the ladder is in cache, false if it is not.
  */
-int ladder_cache_ladder_exists(struct ladder_cache *l, MTLLIB_BUFFER *ref, size_t hash_size, struct domain_name *signer_name);
+int ladder_cache_ladder_exists(struct ladder_cache *l, MTLLIB_BUFFER *ref, size_t hash_size, struct domain_name *signer_name, const uint8_t *key_hash);
 
 
 /**
@@ -161,7 +201,61 @@ int ladder_cache_ladder_exists(struct ladder_cache *l, MTLLIB_BUFFER *ref, size_
  * @param hash_size: length in bytes of the hash (aka security parameter) 
  * @return: MTLLIB_BUFFER pointer or NULL if no ladder
  */
-MTLLIB_BUFFER* ladder_cache_find_ladder(struct ladder_cache *l, SERIESID* sid, size_t hash_size, struct domain_name *signer_name);
+/**
+ * Verify a condensed signature against every cached ladder matching the
+ * SID, signer and public key.
+ * @return 1 if a cached ladder authenticated the signature, -1 if matching
+ *         cached ladder candidates existed but none authenticated it, and
+ *         0 if no matching ladder is cached.
+ */
+int ladder_cache_verify_condensed(struct ladder_cache *l, SERIESID* sid,
+	size_t hash_size, struct domain_name *signer_name,
+	const uint8_t *key_hash, MTLLIB_CTX *ctx, MTLLIB_BUFFER *msg,
+	MTLLIB_BUFFER *sig, MTLLIB_BUFFER **matched, int *attempted);
+MTLLIB_BUFFER* ladder_cache_find_ladder(struct ladder_cache *l, SERIESID* sid,
+	size_t hash_size, struct domain_name *signer_name,
+	const uint8_t *key_hash);
+
+/**
+ * Add an authenticated signed ladder to the query-local list.
+ * @param list: query-local ladder list.
+ * @param region: query region that owns the entry.
+ * @param ladder_buff: complete signed ladder bytes.
+ * @param hash_size: MTL security parameter size in bytes.
+ * @param signer_name: canonical signer name.
+ * @param key_hash: SHA-256 of the DNSKEY public key bytes.
+ * @return 1 if added, 0 if it was already present or on allocation failure.
+ */
+int ladder_local_add(struct mtl_ladder_list* list, struct regional* region,
+	MTLLIB_BUFFER* ladder_buff, size_t hash_size,
+	struct domain_name* signer_name, const uint8_t* key_hash);
+
+/**
+ * Check whether an exact signed ladder (public key and full-tail hash) is in
+ * the query-local list.
+ * @return 1 if present, 0 otherwise.
+ */
+int ladder_local_exists(struct mtl_ladder_list* list, MTLLIB_BUFFER* ladder_buff,
+	size_t hash_size, struct domain_name* signer_name,
+	const uint8_t* key_hash);
+
+/**
+ * Verify a condensed signature against query-local ladders matching the SID,
+ * signer and public key.
+ * @param list: query-local ladder list.
+ * @param sid: series identifier.
+ * @param signer_name: canonical signer name.
+ * @param key_hash: SHA-256 of the DNSKEY public key bytes.
+ * @param ctx: MTL verification context.
+ * @param msg: canonical message buffer.
+ * @param sig: condensed signature buffer.
+ * @param candidates: incremented by the number of matching candidates tried.
+ * @return 1 if a ladder authenticated the proof, 0 otherwise.
+ */
+int ladder_local_verify_condensed(struct mtl_ladder_list* list, SERIESID* sid,
+	struct domain_name* signer_name, const uint8_t* key_hash,
+	MTLLIB_CTX* ctx, MTLLIB_BUFFER* msg, MTLLIB_BUFFER* sig,
+	int* candidates);
 
 /**
  * Clear the ladder cache entries
@@ -242,7 +336,6 @@ uint8_t ladder_cache_is_ladder_equal(MTLLIB_BUFFER *ladder_one, MTLLIB_BUFFER *l
 uint8_t
 ladder_cache_build_sigtag(struct ladder_cache *l, size_t hash_size, struct domain_name *signer_name, MTLLIB_BUFFER *option_data);
 
-
 /**
  * Get the maximum covered index from the specific ladder buffer
  *
@@ -252,4 +345,15 @@ ladder_cache_build_sigtag(struct ladder_cache *l, size_t hash_size, struct domai
  * @return: 0 on success or 1 on failure
  */
 int ladder_buffer_get_right_index(MTLLIB_BUFFER* ladder_buff, size_t hash_size, MTL_INDEX *right_index);
+
+/**
+ * Check that a ladder covers an index with a valid rung range.
+ * @param ladder_buff: complete signed ladder buffer.
+ * @param hash_size: MTL security parameter size in bytes.
+ * @param leaf_index: leaf index to find.
+ * @return 1 if a valid rung covers leaf_index, 0 otherwise.
+ */
+int ladder_buffer_covers_index(MTLLIB_BUFFER* ladder_buff, size_t hash_size,
+	MTL_INDEX leaf_index);
+
 #endif /* SERVICES_CACHE_LADDER_H */

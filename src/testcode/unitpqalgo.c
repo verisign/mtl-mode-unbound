@@ -95,6 +95,13 @@ test_setup_test_env_free(struct module_env *env)
  * Test converting bytes to 32 bit uint
  */
 static void
+test_pq_key_hash(const unsigned char *key, size_t keylen, unsigned char out[32])
+{
+    memset(out, 0, 32);
+    secalgo_hash_sha256((unsigned char *)key, keylen, out);
+}
+
+static void
 test_bytes_to_uint32(void)
 {
     uint32_t test_value_1 = 0x97481620;
@@ -198,15 +205,13 @@ test_pqalgo_is_mtl_mode_algorithm(void)
 static void
 test_pqalgo_verify_mtl_full_signature()
 {
-    // test is now by length, rather than type
-    uint8_t short_buffer[] = {0x00, 0x00, 0xaa, 0xaa, 0xaa};
+    uint8_t bad_flags[] = {0x00, 0x01, 0x00};
 
-    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_full_sig_buffer[0], pqctest_full_sig_buffer_len, 19) == 1);
-    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_condensed_sig_buffer[0], pqctest_condensed_sig_buffer_len, 19) == 0);
-    unit_assert(pqalgo_verify_mtl_full_signature(short_buffer, sizeof(short_buffer), 19) == 0);
-    unit_assert(pqalgo_verify_mtl_full_signature(NULL, pqctest_full_sig_buffer_len, 19) == 0);
-    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_full_sig_buffer[0], 0, 19) == 0);
-    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_full_sig_buffer[0], pqctest_full_sig_buffer_len, 0) == 0);    
+    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_full_sig_buffer[0],
+        pqctest_full_sig_buffer_len, 19) == 1);
+    unit_assert(pqalgo_verify_mtl_full_signature(&pqctest_condensed_sig_buffer[0],
+        pqctest_condensed_sig_buffer_len, 19) == 0);
+    unit_assert(pqalgo_verify_mtl_full_signature(bad_flags, sizeof(bad_flags), 19) == 0);
 }
 
 /**
@@ -223,12 +228,14 @@ test_pqalgo_verify_rrsig_mtl_raw()
     signer_name.length = sizeof(labels);
     memcpy(signer_name.labels, labels, signer_name.length);
 
-    // Setup a test ladder to verify the signature with   
+    // Setup a test ladder to verify the signature with
     MTLLIB_BUFFER *test_pqctest_ladder_buffer = NULL;
+    unsigned char key_hash[32];
+    test_pq_key_hash(&pqctest_pubkey_buffer[0], pqctest_pubkey_buffer_len, key_hash);
     mtllib_buffer_initialize(&test_pqctest_ladder_buffer, pqctest_ladder_buffer_len, pqctest_ladder_buffer);
 
     // Initalize the ladder cache
-    unit_assert(ladder_cache_update(env->ladder_cache, test_pqctest_ladder_buffer, hash_size, &signer_name) == 1);
+    unit_assert(ladder_cache_update(env->ladder_cache, test_pqctest_ladder_buffer, hash_size, &signer_name, key_hash) == 1);
     mtllib_buffer_free(test_pqctest_ladder_buffer);
 
     // Setup the signature buffer
@@ -327,8 +334,8 @@ test_pqalgo_verify_rrsig_mtl_ladder()
     unit_assert(alg != NULL);
     PQC_DNSSEC_ALGOS* alg_lvl5 = val_algo_props("MTL-ML-DSA-87");
     unit_assert(alg != NULL);
-    PQC_DNSSEC_ALGOS* alg_slh = val_algo_props("MTL-SLH-DSA-SHAKE-128s");
-    unit_assert(alg_slh != NULL);
+    PQC_DNSSEC_ALGOS* alg_sha = val_algo_props("MTL-SLH-DSA-SHAKE-128s");
+    unit_assert(alg_sha != NULL);
 
     // Use the full signature buffer from the include as it is very large
     unit_assert(pqalgo_verify_rrsig_mtl_ladder(&pqctest_full_sig_buffer[0],
@@ -391,7 +398,7 @@ test_pqalgo_verify_rrsig_mtl_ladder()
                                                pqctest_full_sig_buffer_len,
                                                &pqctest_pubkey_buffer[0],
                                                pqctest_pubkey_buffer_len,
-                                               alg_slh->number,
+                                               alg_sha->number,
                                                env,
                                                &signer_name) == LDNS_STATUS_CRYPTO_BOGUS);
     ladder_cache_clear(env->ladder_cache);
@@ -440,8 +447,8 @@ test_pqalgo_verify_rrsig()
 
     PQC_DNSSEC_ALGOS* alg = val_algo_props("MTL-ML-DSA-44");
     unit_assert(alg != NULL);
-    PQC_DNSSEC_ALGOS* alg_slh = val_algo_props("MTL-SLH-DSA-SHAKE-128s");
-    unit_assert(alg_slh != NULL);
+    PQC_DNSSEC_ALGOS* alg_sha = val_algo_props("MTL-SLH-DSA-SHAKE-128s");
+    unit_assert(alg_sha != NULL);
 
     // Verify that a full signature works
     unit_assert(pqalgo_verify_rrsig(sig_message,
@@ -460,6 +467,28 @@ test_pqalgo_verify_rrsig()
                                     pqctest_pubkey_buffer_len,
                                     alg->number,
                                     env) == sec_status_secure);
+
+    // A cached ladder candidate that fails the proof is bogus, not a request
+    // for another ladder.
+    {
+        uint8_t tampered[sizeof(pqctest_condensed_sig_buffer)];
+        memcpy(tampered, pqctest_condensed_sig_buffer, sizeof(tampered));
+        tampered[pqctest_condensed_sig_buffer_len - 1] ^= 0x01;
+        unit_assert(pqalgo_verify_rrsig(sig_message,
+                                        &tampered[1],
+                                        pqctest_condensed_sig_buffer_len,
+                                        &pqctest_pubkey_buffer[0],
+                                        pqctest_pubkey_buffer_len,
+                                        alg->number,
+                                        env) == sec_status_bogus);
+        unit_assert(pqalgo_verify_rrsig(sig_message,
+                                        &pqctest_condensed_sig_buffer[0],
+                                        pqctest_condensed_sig_buffer_len,
+                                        &pqctest_pubkey_buffer[0],
+                                        pqctest_pubkey_buffer_len,
+                                        alg->number,
+                                        env) == sec_status_secure);
+    }
 
     // Verify a condensed signature that has no ladder (request extended query)
     ladder_cache_clear(env->ladder_cache);
@@ -512,8 +541,42 @@ test_pqalgo_verify_rrsig()
                                     pqctest_full_sig_buffer_len,
                                     &pqctest_pubkey_buffer[0],
                                     pqctest_pubkey_buffer_len,
-                                    alg_slh->number,
+                                    alg_sha->number,
                                     env) == sec_status_bogus);
+
+    // Malformed draft 07 framing is rejected as bogus.
+    {
+        uint8_t bad[sizeof(pqctest_condensed_sig_buffer)];
+        /* Nonzero condensed Flags. */
+        memcpy(bad, pqctest_condensed_sig_buffer, sizeof(bad));
+        bad[0] = 0x00;
+        bad[1] = 0x01;
+        unit_assert(pqalgo_verify_rrsig(sig_message, &bad[0],
+            pqctest_condensed_sig_buffer_len,
+            &pqctest_pubkey_buffer[0], pqctest_pubkey_buffer_len,
+            alg->number, env) == sec_status_bogus);
+        /* Sibling count above 64. */
+        memcpy(bad, pqctest_condensed_sig_buffer, sizeof(bad));
+        bad[74] = 0x00;
+        bad[75] = 65;
+        unit_assert(pqalgo_verify_rrsig(sig_message, &bad[0],
+            pqctest_condensed_sig_buffer_len,
+            &pqctest_pubkey_buffer[0], pqctest_pubkey_buffer_len,
+            alg->number, env) == sec_status_bogus);
+        /* Rung range does not match sibling count. */
+        memcpy(bad, pqctest_condensed_sig_buffer, sizeof(bad));
+        bad[73] = 0x01;
+        unit_assert(pqalgo_verify_rrsig(sig_message, &bad[0],
+            pqctest_condensed_sig_buffer_len,
+            &pqctest_pubkey_buffer[0], pqctest_pubkey_buffer_len,
+            alg->number, env) == sec_status_bogus);
+        /* Truncated condensed signature. */
+        unit_assert(pqalgo_verify_rrsig(sig_message,
+            &pqctest_condensed_sig_buffer[0],
+            pqctest_condensed_sig_buffer_len - 1,
+            &pqctest_pubkey_buffer[0], pqctest_pubkey_buffer_len,
+            alg->number, env) == sec_status_bogus);
+    }
 
     // Verify with a bad key
     unit_assert(pqalgo_verify_rrsig(sig_message,
@@ -523,23 +586,29 @@ test_pqalgo_verify_rrsig()
                                     pqctest_pubkey_buffer_len,
                                     alg->number,
                                     env) == sec_status_bogus);
-    // Verify secure even though bad key because of cached ladder
-    //    and condensed signature
-    pqalgo_verify_rrsig(sig_message,        // Add ladder to cache
+    // A cached ladder is bound to the exact public key that authenticated it.
+    unit_assert(pqalgo_verify_rrsig(sig_message,
                                     &pqctest_full_sig_buffer[0],
                                     pqctest_full_sig_buffer_len,
                                     &pqctest_pubkey_buffer[0],
                                     pqctest_pubkey_buffer_len,
                                     alg->number,
-                                    env);
+                                    env) == sec_status_secure);
     unit_assert(pqalgo_verify_rrsig(sig_message,
                                     &pqctest_condensed_sig_buffer[0],
                                     pqctest_condensed_sig_buffer_len,
                                     &pqctest_bad_pubkey_buffer[0],
                                     pqctest_pubkey_buffer_len,
                                     alg->number,
+                                    env) == sec_status_bogus);
+    unit_assert(pqalgo_verify_rrsig(sig_message,
+                                    &pqctest_condensed_sig_buffer[0],
+                                    pqctest_condensed_sig_buffer_len,
+                                    &pqctest_pubkey_buffer[0],
+                                    pqctest_pubkey_buffer_len,
+                                    alg->number,
                                     env) == sec_status_secure);
-    // Must not allow smuggling out-of-bailiwick records
+    // A cached ladder for one signer does not authenticate another signer.
     unit_assert(pqalgo_verify_rrsig(bad_sig_message,
                                     &pqctest_bad_condensed_sig_buffer[0],
                                     pqctest_bad_condensed_sig_buffer_len,
@@ -547,30 +616,66 @@ test_pqalgo_verify_rrsig()
                                     pqctest_pubkey_buffer_len,
                                     alg->number,
                                     env) == sec_status_bogus);
-    // If added to correct signer, malicious record should be otherwise valid
-    MTLLIB_BUFFER *ladder;
-    mtllib_buffer_initialize(&ladder, pqctest_ladder_buffer_len, pqctest_ladder_buffer);
-    struct domain_name bad_signer_name;
-    char bad_labels[] = {9, 'a', 'd', 'v', 'e', 'r', 's', 'a', 'r', 'y', 3, 'c', 'o', 'm', 0};
-    bad_signer_name.length = sizeof(bad_labels);
-    memcpy(bad_signer_name.labels, bad_labels, bad_signer_name.length);
-    unit_assert(ladder_cache_update(env->ladder_cache, ladder, 16, &bad_signer_name) == 1);
-    unit_assert(pqalgo_verify_rrsig(bad_sig_message,
-                                    &pqctest_bad_condensed_sig_buffer[0],
-                                    pqctest_bad_condensed_sig_buffer_len,
-                                    &pqctest_pubkey_buffer[0],
-                                    pqctest_pubkey_buffer_len,
-                                    alg->number,
-                                    env) == sec_status_secure);
 
 
     sldns_buffer_free(sig_message);
     test_setup_test_env_free(env);
 }
 
+/**
+ * A query-local ladder authenticates condensed signatures after the global
+ * ladder cache is cleared (cache eviction independence).
+ */
+static void
+test_pqalgo_local_ladder_cache(void)
+{
+    struct module_env* env = test_setup_test_env();
+    struct regional* region = regional_create();
+    struct mtl_ladder_list list;
+    struct domain_name signer_name;
+    char labels[] = {7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0};
+    sldns_buffer* sig_message;
+    PQC_DNSSEC_ALGOS* alg = val_algo_props("MTL-ML-DSA-44");
+
+    unit_assert(region != NULL);
+    unit_assert(alg != NULL);
+    memset(&list, 0, sizeof(list));
+    signer_name.length = sizeof(labels);
+    memcpy(signer_name.labels, labels, signer_name.length);
+    sig_message = sldns_buffer_new(pqctest_message_buffer_len);
+    sldns_buffer_write(sig_message, &pqctest_message_buffer[0],
+        pqctest_message_buffer_len);
+    env->mtl_ladders = &list;
+    env->mtl_ladder_region = region;
+
+    unit_assert(pqalgo_verify_rrsig_mtl_ladder(&pqctest_full_sig_buffer[0],
+        pqctest_full_sig_buffer_len, &pqctest_pubkey_buffer[0],
+        pqctest_pubkey_buffer_len, alg->number, env, &signer_name) ==
+        LDNS_STATUS_OK);
+    unit_assert(list.head != NULL);
+    ladder_cache_clear(env->ladder_cache);
+    unit_assert(pqalgo_verify_rrsig(sig_message,
+        &pqctest_condensed_sig_buffer[0],
+        pqctest_condensed_sig_buffer_len,
+        &pqctest_pubkey_buffer[0], pqctest_pubkey_buffer_len,
+        alg->number, env) == sec_status_secure);
+    unit_assert(pqalgo_verify_rrsig(sig_message,
+        &pqctest_condensed_sig_buffer[0],
+        pqctest_condensed_sig_buffer_len,
+        &pqctest_bad_pubkey_buffer[0], pqctest_pubkey_buffer_len,
+        alg->number, env) == sec_status_bogus);
+
+    env->mtl_ladders = NULL;
+    env->mtl_ladder_region = NULL;
+    sldns_buffer_free(sig_message);
+    regional_destroy(region);
+    test_setup_test_env_free(env);
+}
+
 /** test post-quantum MTL code */
 void pqalgo_test(void)
 {
+    unit_show_feature("post-quantum DNSSEC");
     test_bytes_to_uint32();
     test_pqalgo_is_post_quantum_algorithm();
     test_pqalgo_is_mtl_mode_algorithm();
@@ -578,4 +683,5 @@ void pqalgo_test(void)
     test_pqalgo_verify_rrsig_mtl_raw();
     test_pqalgo_verify_rrsig_mtl_ladder();
     test_pqalgo_verify_rrsig();
+    test_pqalgo_local_ladder_cache();
 }

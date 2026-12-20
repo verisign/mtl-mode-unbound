@@ -909,6 +909,28 @@ struct ub_server_stats {
 	/** total time spent in the RRSIG signature verification that succeeded,
 	 * in nanoseconds, per DNSSEC algorithm number of the RRSIG */
 	long long val_time_algo_nanosec[UB_STATS_ALGO_NUM];
+	/** number of MTL full-signature ladder checks */
+	long long mtl_ladder_full;
+	/** number of MTL exact signed-ladder cache hits */
+	long long mtl_ladder_cached;
+	/** number of MTL inner ML-DSA signed-ladder verifications */
+	long long mtl_ladder_inner;
+	/** number of failed MTL inner signed-ladder verifications */
+	long long mtl_ladder_inner_fail;
+	/** number of MTL condensed-signature verifications */
+	long long mtl_condensed_verify;
+	/** number of MTL cached ladder candidates tried for proofs */
+	long long mtl_condensed_candidates;
+	/** number of MTL condensed proof failures with cached candidates */
+	long long mtl_condensed_fail;
+	/** number of MTL Merkle proof verification calls */
+	long long mtl_proof_verify;
+	/** number of MTL message pre-scan passes */
+	long long mtl_preverify_scan;
+	/** number of MTL full ladders authenticated during pre-scan */
+	long long mtl_preverify_carriers;
+	/** number of malformed MTL signature parse rejections */
+	long long mtl_parse_reject;
 };
 
 /**

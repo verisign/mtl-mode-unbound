@@ -126,29 +126,22 @@ size_t val_algo_get_condensed_offset(uint8_t algo)
  */
 size_t val_algo_mtl_sig_buffer_condensed_sig_len(uint8_t *buffer, size_t buffer_len,
                                         uint16_t hash_size) {
-    size_t buffer_offset = 2 + (2 * hash_size) + hash_size + (MTL_INDEX_LEN * 3);
+    size_t buffer_offset = 2 + (3 * (size_t)hash_size) + (MTL_INDEX_LEN * 3);
     uint16_t sib_hash_count = 0;
 
-    if((buffer == NULL)||(buffer_len < buffer_offset + 2)) {
+    if(buffer == NULL || hash_size == 0 || hash_size > 32 ||
+       buffer_len < buffer_offset + 2) {
         return 0;
     }
-
-    /* The condensed signature is the following length
-     * Flags: 2 bytes
-     * SID: 2 * hash_size bytes
-     * Randomizer: hash_size bytes
-     * Leaf Index: MTL_ID bytes
-     * Rung Left Index: MTL_ID bytes
-     * Rung Right Index: MTL_ID bytes
-     Sibling count: 2 bytes
-     Siblings: sibling count * hash_size
-     */
-    // buffer_offset
-    
-     // Sibiling Hash Count: 2 bytes
-    buffer_offset += (uint16_t)bytes_to_uint16(&buffer[buffer_offset], &sib_hash_count);
-     // Sibiling Hash Values: count * hash_size bytes
-    buffer_offset += (sib_hash_count * hash_size);
-
+    buffer_offset += bytes_to_uint16(&buffer[buffer_offset], &sib_hash_count);
+    if(sib_hash_count > 64) {
+        return 0;
+    }
+    if((size_t)sib_hash_count > (buffer_len - buffer_offset) / hash_size) {
+        return 0;
+    }
+    buffer_offset += (size_t)sib_hash_count * hash_size;
+    if(buffer_offset > buffer_len)
+        return 0;
     return buffer_offset;
 }

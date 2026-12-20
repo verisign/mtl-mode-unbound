@@ -491,8 +491,7 @@ mtl_add_signed_ladder(struct ladder_cache *cache, SERIESID* sid, uint64_t leaf_i
 	sigtags *tags = *tags_ptr;
 
     if((sid == NULL) || (signer_name == NULL) || (tags == NULL) || (hash_size == 0) || (cache == NULL) ) {
-        // Inavlid configuration so no match
-		fprintf(stderr, " !!!!!! ERROR - Input Pointers Null (cache %p)\n", cache);
+        // Invalid configuration so no match
         return match_found;
     }
 
@@ -519,25 +518,16 @@ mtl_add_signed_ladder(struct ladder_cache *cache, SERIESID* sid, uint64_t leaf_i
     // If there was no match need to return 1, but also need to 
     // save this ladder in the edns list so that future requests are condensed (deuplicated)
     if (match_found == 1) {
-		*ladder = ladder_cache_find_ladder(cache, sid, hash_size, signer_name);
-		if(*ladder != NULL) {
-			MTL_INDEX right_index;
-			if(ladder_buffer_get_right_index(*ladder, hash_size, &right_index) != 0) {
-				// Ladder buffer error, don't cache this but also don't send condensed
-				return 1;
-			}
-
-			for (int i=0; i<MAX_SIG_TAGS*2; i++) {
-				if (tags->records[i].sid_length == 0) {
-					tags->records[i].max_ladder_index = right_index;
-					memcpy(tags->records[i].sid, sid, hash_size*2);
-					tags->records[i].sid_length = hash_size*2;
-					tags->records[i].signer.length = signer_name->length;
-					memcpy(tags->records[i].signer.labels, signer_name->labels, signer_name->length);
-					break;
-				}
-			}   
-		} 
+		*ladder = ladder_cache_find_ladder(cache, sid, hash_size,
+			signer_name, NULL);
+		if(*ladder != NULL &&
+		   !ladder_buffer_covers_index(*ladder, hash_size, leaf_index)) {
+			mtllib_buffer_free(*ladder);
+			*ladder = NULL;
+		}
+		/* Do not synthesize client SigTags for a response: without a matching
+		 * client SigTag each RRSIG carries its ladder so the response remains
+		 * independently verifiable. */
     }
     return match_found;
 }
@@ -669,55 +659,108 @@ packed_rrset_encode(struct ub_packed_rrset_key* key, sldns_buffer* pkt,
 			// Length in bytes (minus the 2 bytes for length)
 			// Type Covers
 			uint8_t dnssec_algorithm = data->rr_data[i][4];
-			if(mtl_rrsig_is_complete(data->rr_data[i], data->rr_len[i])) {	
+			if(mtl_rrsig_is_complete(data->rr_data[i], data->rr_len[i])) {
 				uint16_t hash_size = val_algo_get_hash_size(dnssec_algorithm);
-				size_t rrset_len_offset = sldns_buffer_position(pkt);
-				size_t rrset_len = 0;
-				
-				// Write the RRSIG information 
-				sldns_buffer buf;
-				struct domain_name *signer_name = NULL;
-				sldns_buffer_init_frm_data(&buf, &data->rr_data[i][2], data->rr_len[i] - 2);
-				signer_name = pqalgo_get_rrsig_signers_name(&buf);
-
 				uint8_t* dname = &data->rr_data[i][20];
 				size_t max_name_len = data->rr_len[i] - 20;
 				size_t dname_length = dname_valid(dname, max_name_len);
-				sldns_buffer_write(pkt, data->rr_data[i], 20 + dname_length);
-				rrset_len += 20 + dname_length;
-
-				// Write the condensed signature
-				uint8_t* mtl_sig_offset = &data->rr_data[i][20+dname_length]; 
-				size_t mtl_sig_length = data->rr_len[i] - 20 - dname_length;
-				size_t condensed_sig_length = val_algo_mtl_sig_buffer_condensed_sig_len(mtl_sig_offset, mtl_sig_length, hash_size);
-				sldns_buffer_write(pkt, mtl_sig_offset, condensed_sig_length);
-				rrset_len += condensed_sig_length;
-
-				// Write the ladder if needed
-				// Condensed signature leaf index is 8 octets located at 2 + 32 + 16 octets.
-				MTL_INDEX leaf_index = sldns_read_uint64(&mtl_sig_offset[50]);
+				uint8_t* mtl_sig_offset = NULL;
+				size_t mtl_sig_length, condensed_sig_length;
+				size_t leaf_offset;
+				MTL_INDEX leaf_index;
 				SERIESID sid;
+				struct domain_name* signer_name = NULL;
+				sldns_buffer buf;
+				int need_ladder = 1;
+				int can_rewrite = 0;
+				MTLLIB_BUFFER* ladder = NULL;
+
+				if(dname_length == 0 ||
+				   hash_size == 0 ||
+				   20 + dname_length >= data->rr_len[i]) {
+					/* leave the original full RRSIG intact */
+					if(sldns_buffer_remaining(pkt) < data->rr_len[i])
+						return RETVAL_TRUNC;
+					sldns_buffer_write(pkt, data->rr_data[i], data->rr_len[i]);
+					continue;
+				}
+				mtl_sig_offset = &data->rr_data[i][20 + dname_length];
+				mtl_sig_length = data->rr_len[i] - 20 - dname_length;
+				condensed_sig_length = val_algo_mtl_sig_buffer_condensed_sig_len(
+					mtl_sig_offset, mtl_sig_length, hash_size);
+				if(condensed_sig_length == 0 ||
+				   condensed_sig_length > mtl_sig_length) {
+					if(sldns_buffer_remaining(pkt) < data->rr_len[i])
+						return RETVAL_TRUNC;
+					sldns_buffer_write(pkt, data->rr_data[i], data->rr_len[i]);
+					continue;
+				}
+				sldns_buffer_init_frm_data(&buf, &data->rr_data[i][2],
+					data->rr_len[i] - 2);
+				signer_name = pqalgo_get_rrsig_signers_name(&buf);
+				if(signer_name == NULL) {
+					if(sldns_buffer_remaining(pkt) < data->rr_len[i])
+						return RETVAL_TRUNC;
+					sldns_buffer_write(pkt, data->rr_data[i], data->rr_len[i]);
+					continue;
+				}
+				leaf_offset = 2 + 3 * (size_t)hash_size;
+				if(leaf_offset + 8 > condensed_sig_length) {
+					free(signer_name);
+					if(sldns_buffer_remaining(pkt) < data->rr_len[i])
+						return RETVAL_TRUNC;
+					sldns_buffer_write(pkt, data->rr_data[i], data->rr_len[i]);
+					continue;
+				}
+				leaf_index = sldns_read_uint64(&mtl_sig_offset[leaf_offset]);
 				sid.length = hash_size * 2;
 				memcpy(sid.id, &mtl_sig_offset[2], sid.length);
-
-				if(mtl_add_signed_ladder(lcache, &sid, leaf_index, signer_name, hash_size, &tags, &ladder)) {
-					if(ladder != NULL) {
-						/* the check above cover rr_len only, the ladder is extra */
-						if (sldns_buffer_remaining(pkt) < mtllib_buffer_in_use(ladder)) {
+				need_ladder = mtl_add_signed_ladder(lcache, &sid,
+					leaf_index, signer_name, hash_size, &tags, &ladder);
+				if(need_ladder && ladder == NULL) {
+					/* No authenticated ladder available for a client
+					 * without a matching SigTag: preserve the full RRSIG. */
+					can_rewrite = 0;
+				} else {
+					can_rewrite = 1;
+				}
+				if(!can_rewrite) {
+					free(signer_name);
+					if(sldns_buffer_remaining(pkt) < data->rr_len[i])
+						return RETVAL_TRUNC;
+					sldns_buffer_write(pkt, data->rr_data[i], data->rr_len[i]);
+					continue;
+				}
+				{
+					size_t rrset_len = 20 + dname_length +
+						condensed_sig_length +
+						(need_ladder && ladder != NULL ?
+						 mtllib_buffer_in_use(ladder) : 0);
+					if(sldns_buffer_remaining(pkt) < rrset_len) {
+						if(ladder != NULL)
 							mtllib_buffer_free(ladder);
-							free(signer_name);
-							return RETVAL_TRUNC;
-						}
-						sldns_buffer_write(pkt, mtllib_buffer_data_ptr(ladder), mtllib_buffer_in_use(ladder));	
-						rrset_len += mtllib_buffer_in_use(ladder);
+						free(signer_name);
+						return RETVAL_TRUNC;
+					}
+					size_t rrset_len_offset = sldns_buffer_position(pkt);
+					sldns_buffer_write(pkt, data->rr_data[i],
+						20 + dname_length);
+					sldns_buffer_write(pkt, mtl_sig_offset,
+						condensed_sig_length);
+					if(need_ladder && ladder != NULL) {
+						sldns_buffer_write(pkt,
+							mtllib_buffer_data_ptr(ladder),
+							mtllib_buffer_in_use(ladder));
 						mtllib_buffer_free(ladder);
 						ladder = NULL;
 					}
+					sldns_buffer_write_u16_at(pkt,
+						rrset_len_offset, rrset_len - 2);
 				}
 				free(signer_name);
-				// Update the length of the RRSet based on what was provided
-				sldns_buffer_write_u16_at(pkt, rrset_len_offset, rrset_len - 2);	
 			} else {
+				if(sldns_buffer_remaining(pkt) < data->rr_len[i])
+					return RETVAL_TRUNC;
 				sldns_buffer_write(pkt, data->rr_data[i],data->rr_len[i]);
 			}
 		}

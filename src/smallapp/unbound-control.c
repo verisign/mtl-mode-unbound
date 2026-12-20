@@ -487,6 +487,28 @@ static void print_extended(struct ub_stats_info* s, int inhibit_zero)
 			s->svr.rrsig_alg_bytes[i]);
 	}
 
+	if(!inhibit_zero || s->svr.mtl_ladder_full)
+		PR_UL("mtl.ladder.full", s->svr.mtl_ladder_full);
+	if(!inhibit_zero || s->svr.mtl_ladder_cached)
+		PR_UL("mtl.ladder.cached", s->svr.mtl_ladder_cached);
+	if(!inhibit_zero || s->svr.mtl_ladder_inner)
+		PR_UL("mtl.ladder.inner", s->svr.mtl_ladder_inner);
+	if(!inhibit_zero || s->svr.mtl_ladder_inner_fail)
+		PR_UL("mtl.ladder.inner_fail", s->svr.mtl_ladder_inner_fail);
+	if(!inhibit_zero || s->svr.mtl_condensed_verify)
+		PR_UL("mtl.condensed.verify", s->svr.mtl_condensed_verify);
+	if(!inhibit_zero || s->svr.mtl_condensed_candidates)
+		PR_UL("mtl.condensed.candidates", s->svr.mtl_condensed_candidates);
+	if(!inhibit_zero || s->svr.mtl_condensed_fail)
+		PR_UL("mtl.condensed.fail", s->svr.mtl_condensed_fail);
+	if(!inhibit_zero || s->svr.mtl_proof_verify)
+		PR_UL("mtl.proof.verify", s->svr.mtl_proof_verify);
+	if(!inhibit_zero || s->svr.mtl_preverify_scan)
+		PR_UL("mtl.preverify.scan", s->svr.mtl_preverify_scan);
+	if(!inhibit_zero || s->svr.mtl_preverify_carriers)
+		PR_UL("mtl.preverify.carriers", s->svr.mtl_preverify_carriers);
+	if(!inhibit_zero || s->svr.mtl_parse_reject)
+		PR_UL("mtl.parse.reject", s->svr.mtl_parse_reject);
 	PR_UL("num.query.aggressive.NOERROR", s->svr.num_neg_cache_noerror);
 	PR_UL("num.query.aggressive.NXDOMAIN", s->svr.num_neg_cache_nxdomain);
 	/* threat detection */

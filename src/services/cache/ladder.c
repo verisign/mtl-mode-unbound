@@ -40,6 +40,7 @@
  * This file contains the ladder cache.
  */
 #include "config.h"
+#include <string.h>
 #include "services/cache/ladder.h"
 #include "sldns/rrdef.h"
 #include "util/storage/slabhash.h"
@@ -52,6 +53,7 @@
 #include "util/alloc.h"
 #include "util/net_help.h"
 #include "util/storage/lookup3.h"
+#include "util/regional.h"
 #include "validator/val_secalgo.h"
 
 #include <mtllib/mtl.h>
@@ -187,6 +189,52 @@ int ladder_buffer_get_right_index(MTLLIB_BUFFER* ladder_buff, size_t hash_size, 
 }
 
 
+int ladder_buffer_covers_index(MTLLIB_BUFFER* ladder_buff, size_t hash_size,
+	MTL_INDEX leaf_index)
+{
+	uint8_t* data;
+	size_t header_len, rung_size, rung_count, i;
+	uint16_t flags, count;
+
+	if(ladder_buff == NULL || hash_size == 0 || hash_size > 32 ||
+	   ladder_buff->buffer_data == NULL)
+		return 0;
+	data = ladder_buff->buffer_data;
+	header_len = 2 + (2 * hash_size) + 2;
+	if(ladder_buff->buffer_position < header_len)
+		return 0;
+	bytes_to_uint16(data, &flags);
+	if(flags != 0)
+		return 0;
+	bytes_to_uint16(data + header_len - 2, &count);
+	if(count == 0)
+		return 0;
+	rung_count = count;
+	rung_size = (2 * MTL_INDEX_LEN) + hash_size;
+	if(rung_count > (ladder_buff->buffer_position - header_len) / rung_size)
+		return 0;
+	for(i = 0; i < rung_count; i++) {
+		uint8_t* rung = data + header_len + (i * rung_size);
+		MTL_INDEX left, right;
+		bytes_to_mtl_index(rung, &left);
+		bytes_to_mtl_index(rung + MTL_INDEX_LEN, &right);
+		if(left > right)
+			return 0;
+		if(i > 0) {
+			MTL_INDEX prev_left, prev_right;
+			uint8_t* prev = data + header_len + ((i - 1) * rung_size);
+			bytes_to_mtl_index(prev, &prev_left);
+			bytes_to_mtl_index(prev + MTL_INDEX_LEN, &prev_right);
+			if(left <= prev_right)
+				return 0;
+			(void)prev_left;
+		}
+		if(leaf_index >= left && leaf_index <= right)
+			return 1;
+	}
+	return 0;
+}
+
 /**
  * Update or insert a ladder in the ladder cache for future use.
  * Will lookup the ladder to see if it is in the cache and then
@@ -198,159 +246,412 @@ int ladder_buffer_get_right_index(MTLLIB_BUFFER* ladder_buff, size_t hash_size, 
  * @return: true if the passed reference is updated,
  *          false if it is unchanged.
  */
-int ladder_cache_update(struct ladder_cache *l, MTLLIB_BUFFER* ladder_buff, size_t hash_size, struct domain_name *signer_name)
+static int
+ladder_cache_key_init(struct ladder_cache_key *key, MTLLIB_BUFFER *ladder_buff,
+	size_t hash_size, struct domain_name *signer_name,
+	const uint8_t *key_hash)
 {
-	MTLLIB_BUFFER *cache_ladder = NULL;
-	struct ladder_cache_key *key = NULL;
+	if (key == NULL || ladder_buff == NULL || hash_size == 0 ||
+	    signer_name == NULL || key_hash == NULL ||
+	    ladder_buff->buffer_data == NULL ||
+	    ladder_buff->buffer_position == 0 ||
+	    ladder_buff->buffer_position > ladder_buff->buffer_length)
+		return 0;
+	memset(key, 0, sizeof(*key));
+	if (ladder_buffer_get_sid(ladder_buff, hash_size, &key->sid) != 0)
+		return 0;
+	if (signer_name->length == 0 ||
+	    signer_name->length > sizeof(key->signer_name.labels))
+		return 0;
+	key->signer_name.length = signer_name->length;
+	memcpy(key->signer_name.labels, signer_name->labels, signer_name->length);
+	memcpy(key->key_hash, key_hash, LADDER_CACHE_KEY_HASH_LEN);
+	secalgo_hash_sha256(ladder_buff->buffer_data,
+		ladder_buff->buffer_position, key->tail_hash);
+	return 1;
+}
+
+static hashvalue_type
+ladder_cache_bin_hash(const struct ladder_cache_key *key)
+{
+	/* Keep all ladders for one signer name in the same slab/bin so the
+	 * SigTag builder and condensed-signature lookup can find every key
+	 * and tail for that signer. */
+	return hashlittle(key->signer_name.labels, key->signer_name.length, 0xaa);
+}
+
+int ladder_cache_update(struct ladder_cache *l, MTLLIB_BUFFER* ladder_buff,
+	size_t hash_size, struct domain_name *signer_name, const uint8_t *key_hash)
+{
 	struct ladder_cache_key lookup_key;
+	struct ladder_cache_key *key = NULL;
+	struct lruhash_entry *e = NULL;
+	MTLLIB_BUFFER *new_rec = NULL;
+	hashvalue_type h;
 
-	if ((ladder_buff == NULL) || (l == NULL) || (ladder_buff->buffer_position == 0) || 
-	    (hash_size == 0) || (signer_name == NULL))
-	{
+	if (l == NULL || !ladder_cache_key_init(&lookup_key, ladder_buff,
+			hash_size, signer_name, key_hash))
 		return 0;
-	}
 
-	if(ladder_buffer_get_sid(ladder_buff, hash_size, &lookup_key.sid)) {
-		return 0;
-	}
-	lookup_key.signer_name.length = signer_name->length;
-	memcpy(lookup_key.signer_name.labels, signer_name->labels, signer_name->length);
-
-	// Compute hashtable hint
-	hashvalue_type h = hashlittle(lookup_key.signer_name.labels, lookup_key.signer_name.length, 0xaa);
-
-	struct lruhash_entry *e;
-	/* looks up item with a readlock - no editing! */
-	if ((e = slabhash_lookup(&l->table, h, &lookup_key, 0)) != 0)
-	{
-		// For each ladder in the e->data, do the ladder compare
-		cache_ladder = (MTLLIB_BUFFER*)e->data;
-		if (ladder_cache_is_ladder_equal(ladder_buff, cache_ladder))
-		{
-			lock_rw_unlock(&e->lock);
-			return 2;
-		}
-	}
-
-	// Add the ladder to the cache, or create it if e is NULL
+	h = ladder_cache_bin_hash(&lookup_key);
+	e = slabhash_lookup(&l->table, h, &lookup_key, 0);
 	if (e != NULL) {
+		int equal = ladder_cache_is_ladder_equal(ladder_buff,
+			(MTLLIB_BUFFER *)e->data);
 		lock_rw_unlock(&e->lock);
+		if (equal)
+			return 2;
 	}
 
-	/* Always insert a new entry. If the key exists slabhash_insert swaps 
-	* the data under the write lock and frees the old data and this key. */
 	key = calloc(1, sizeof(struct ladder_cache_key));
-	if (key == NULL) {
+	if (key == NULL)
 		return 2;
-	}
-
-	MTLLIB_BUFFER* new_rec = NULL;	
-	if (mtllib_buffer_initialize(&new_rec, ladder_buff->buffer_position, NULL) != MTLLIB_OK) {
-		free(key);
-		return 2;
-    }
-
-	memcpy(new_rec->buffer_data, ladder_buff->buffer_data, ladder_buff->buffer_position);
-	new_rec->buffer_position = ladder_buff->buffer_position;
 	lock_rw_init(&key->entry.lock);
 	key->entry.hash = h;
 	key->entry.key = key;
+	key->entry.data = NULL;
+	key->sid = lookup_key.sid;
+	key->signer_name = lookup_key.signer_name;
+	memcpy(key->key_hash, lookup_key.key_hash, sizeof(key->key_hash));
+	memcpy(key->tail_hash, lookup_key.tail_hash, sizeof(key->tail_hash));
+
+	if (mtllib_buffer_initialize(&new_rec, ladder_buff->buffer_position,
+			NULL) != MTLLIB_OK) {
+		lock_rw_destroy(&key->entry.lock);
+		free(key);
+		return 2;
+	}
+	memcpy(new_rec->buffer_data, ladder_buff->buffer_data,
+		ladder_buff->buffer_position);
+	new_rec->buffer_position = ladder_buff->buffer_position;
 	key->entry.data = new_rec;
-	key->sid.length = lookup_key.sid.length;
-	memcpy(key->sid.id, lookup_key.sid.id, lookup_key.sid.length);
-	key->signer_name.length = lookup_key.signer_name.length;
-	memcpy(key->signer_name.labels, lookup_key.signer_name.labels, lookup_key.signer_name.length);
 	slabhash_insert(&l->table, h, &key->entry, new_rec, NULL);
 	return 1;
 }
 
-/**
- * Check to see if the ladder is currently in the ladder cache.
- * Note: This function checks the ladder IDs and all rungs match. Thus
- *       updated ladders with different rungs will return false.
- *
- * @param l: the ladder cache.
- * @param ref: reference ladder buffer pointer
- * @param hash_size: length in bytes of the hash (aka security parameter)
- * @return: true if the ladder is in cache, false if it is not.
- */
-int ladder_cache_ladder_exists(struct ladder_cache *l, MTLLIB_BUFFER *ref, size_t hash_size, struct domain_name *signer_name)
+int ladder_cache_ladder_exists(struct ladder_cache *l, MTLLIB_BUFFER *ref,
+	size_t hash_size, struct domain_name *signer_name,
+	const uint8_t *key_hash)
 {
-	struct ladder_cache_key cache_key;
+	struct ladder_cache_key lookup_key;
+	struct lruhash_entry *e = NULL;
+	int found = 0;
 
-	if ((ref == NULL) || (l == NULL) || (hash_size == 0) || (signer_name == NULL))
-	{
+	if (l == NULL || !ladder_cache_key_init(&lookup_key, ref, hash_size,
+			signer_name, key_hash))
 		return 0;
-	}
-
-	if(ladder_buffer_get_sid(ref, hash_size, &cache_key.sid)) {
-		return 0;
-	}
-	cache_key.signer_name.length = signer_name->length;
-	memcpy(cache_key.signer_name.labels, signer_name->labels, signer_name->length);
-
-
-	// Compute hashtable hint
-	hashvalue_type h = hashlittle(cache_key.signer_name.labels, cache_key.signer_name.length, 0xaa);
-
-	struct lruhash_entry *e;
-	/* looks up item with a readlock - no editing! */
-	e = slabhash_lookup(&l->table, h, &cache_key, 0);
-	if(e != NULL) 
-	{
-		MTLLIB_BUFFER *cache_ladder = (MTLLIB_BUFFER*)e->data;
-		if (ladder_cache_is_ladder_equal(ref, cache_ladder))
-		{
-			lock_rw_unlock(&e->lock);
-			return 1;
-		}
+	e = slabhash_lookup(&l->table, ladder_cache_bin_hash(&lookup_key),
+		&lookup_key, 0);
+	if (e != NULL) {
+		found = ladder_cache_is_ladder_equal(ref,
+			(MTLLIB_BUFFER *)e->data);
 		lock_rw_unlock(&e->lock);
 	}
+	return found;
+}
 
+struct ladder_copy_node {
+	MTLLIB_BUFFER* ladder;
+	struct ladder_copy_node* next;
+};
+
+struct ladder_verify_args {
+	SERIESID sid;
+	struct domain_name signer_name;
+	uint8_t key_hash[LADDER_CACHE_KEY_HASH_LEN];
+	struct ladder_copy_node* copies;
+	int candidates;
+};
+
+static int
+ladder_key_matches(const struct ladder_cache_key* key, const SERIESID* sid,
+	const struct domain_name* signer_name, const uint8_t* key_hash)
+{
+	if (key->sid.length != sid->length ||
+	    memcmp(key->sid.id, sid->id, sid->length) != 0 ||
+	    key->signer_name.length != signer_name->length ||
+	    memcmp(key->signer_name.labels, signer_name->labels,
+		signer_name->length) != 0)
+		return 0;
+	if (key_hash != NULL &&
+	    memcmp(key->key_hash, key_hash, LADDER_CACHE_KEY_HASH_LEN) != 0)
+		return 0;
+	return 1;
+}
+
+static MTLLIB_BUFFER*
+ladder_buffer_copy(const MTLLIB_BUFFER* src)
+{
+	MTLLIB_BUFFER* copy = NULL;
+	if (src == NULL || src->buffer_data == NULL ||
+	    src->buffer_position == 0 ||
+	    src->buffer_position > src->buffer_length)
+		return NULL;
+	if (mtllib_buffer_initialize(&copy, src->buffer_position, NULL) !=
+	    MTLLIB_OK)
+		return NULL;
+	memcpy(copy->buffer_data, src->buffer_data, src->buffer_position);
+	copy->buffer_position = src->buffer_position;
+	return copy;
+}
+
+static void
+ladder_copy_list_free(struct ladder_copy_node* list)
+{
+	while (list != NULL) {
+		struct ladder_copy_node* next = list->next;
+		if (list->ladder != NULL)
+			mtllib_buffer_free(list->ladder);
+		free(list);
+		list = next;
+	}
+}
+
+static void
+ladder_cache_verify_cb(struct lruhash_entry* e, void* arg)
+{
+	struct ladder_verify_args* a = (struct ladder_verify_args*)arg;
+	struct ladder_cache_key* key;
+	struct ladder_copy_node* node;
+	MTLLIB_BUFFER* copy;
+
+	if (a == NULL || e == NULL || e->key == NULL || e->data == NULL)
+		return;
+	key = (struct ladder_cache_key*)e->key;
+	if (!ladder_key_matches(key, &a->sid, &a->signer_name, a->key_hash))
+		return;
+	copy = ladder_buffer_copy((MTLLIB_BUFFER*)e->data);
+	if (copy == NULL)
+		return;
+	node = (struct ladder_copy_node*)malloc(sizeof(*node));
+	if (node == NULL) {
+		mtllib_buffer_free(copy);
+		return;
+	}
+	node->ladder = copy;
+	node->next = a->copies;
+	a->copies = node;
+	a->candidates++;
+}
+
+int ladder_cache_verify_condensed(struct ladder_cache *l, SERIESID* sid,
+	size_t hash_size, struct domain_name *signer_name,
+	const uint8_t *key_hash, MTLLIB_CTX *ctx, MTLLIB_BUFFER *msg,
+	MTLLIB_BUFFER *sig, MTLLIB_BUFFER **matched, int *attempted)
+{
+	struct ladder_verify_args args;
+	struct lruhash *table;
+	struct ladder_copy_node* node;
+	int found = 0;
+	int tried = 0;
+
+	if (matched != NULL)
+		*matched = NULL;
+	if (attempted != NULL)
+		*attempted = 0;
+	if (l == NULL || sid == NULL || hash_size == 0 ||
+	    signer_name == NULL || signer_name->length == 0 ||
+	    signer_name->length > sizeof(args.signer_name.labels) ||
+	    key_hash == NULL || ctx == NULL || msg == NULL || sig == NULL)
+		return 0;
+	memset(&args, 0, sizeof(args));
+	args.sid = *sid;
+	args.signer_name.length = signer_name->length;
+	memcpy(args.signer_name.labels, signer_name->labels,
+		signer_name->length);
+	memcpy(args.key_hash, key_hash, LADDER_CACHE_KEY_HASH_LEN);
+	table = slabhash_gettable(&l->table,
+		hashlittle(signer_name->labels, signer_name->length, 0xaa));
+	lruhash_traverse(table, 0, ladder_cache_verify_cb, &args);
+	for (node = args.copies; node != NULL; node = node->next) {
+		tried++;
+		if (mtllib_verify(ctx, msg, sig, node->ladder, NULL) ==
+		    MTLLIB_OK) {
+			found = 1;
+			if (matched != NULL) {
+				*matched = node->ladder;
+				node->ladder = NULL;
+			}
+			break;
+		}
+	}
+	ladder_copy_list_free(args.copies);
+	if (attempted != NULL)
+		*attempted = tried;
+	if (found)
+		return 1;
+	return args.candidates > 0 ? -1 : 0;
+}
+
+struct ladder_find_args {
+	struct ladder_cache_key lookup_key;
+	const uint8_t* key_hash;
+	MTLLIB_BUFFER* result;
+	int matches;
+};
+
+static void
+ladder_cache_find_cb(struct lruhash_entry *e, void *arg)
+{
+	struct ladder_find_args *a = (struct ladder_find_args *)arg;
+	struct ladder_cache_key *key;
+
+	if (a == NULL || e == NULL || e->key == NULL || e->data == NULL)
+		return;
+	key = (struct ladder_cache_key *)e->key;
+	if (!ladder_key_matches(key, &a->lookup_key.sid,
+		&a->lookup_key.signer_name, a->key_hash))
+		return;
+	a->matches++;
+	if (a->key_hash != NULL) {
+		if (a->result == NULL)
+			a->result = ladder_buffer_copy((MTLLIB_BUFFER *)e->data);
+		return;
+	}
+	/* Without a key hash only a unique ladder is unambiguous. */
+	if (a->matches == 1) {
+		a->result = ladder_buffer_copy((MTLLIB_BUFFER *)e->data);
+	} else {
+		if (a->result != NULL) {
+			mtllib_buffer_free(a->result);
+			a->result = NULL;
+		}
+	}
+}
+
+MTLLIB_BUFFER*
+ladder_cache_find_ladder(struct ladder_cache *l, SERIESID* sid,
+	size_t hash_size, struct domain_name *signer_name,
+	const uint8_t *key_hash)
+{
+	struct ladder_find_args args;
+	struct lruhash *table;
+
+	if (l == NULL || sid == NULL || hash_size == 0 ||
+	    signer_name == NULL || signer_name->length == 0 ||
+	    signer_name->length > sizeof(args.lookup_key.signer_name.labels))
+		return NULL;
+	memset(&args, 0, sizeof(args));
+	args.lookup_key.sid = *sid;
+	args.lookup_key.signer_name.length = signer_name->length;
+	memcpy(args.lookup_key.signer_name.labels, signer_name->labels,
+		signer_name->length);
+	args.key_hash = key_hash;
+	table = slabhash_gettable(&l->table,
+		hashlittle(signer_name->labels, signer_name->length, 0xaa));
+	lruhash_traverse(table, 0, ladder_cache_find_cb, &args);
+	if (args.key_hash == NULL && args.matches > 1 && args.result != NULL) {
+		mtllib_buffer_free(args.result);
+		args.result = NULL;
+	}
+	return args.result;
+}
+
+int ladder_local_add(struct mtl_ladder_list* list, struct regional* region,
+	MTLLIB_BUFFER* ladder_buff, size_t hash_size,
+	struct domain_name* signer_name, const uint8_t* key_hash)
+{
+	struct ladder_cache_key k;
+	struct mtl_ladder_entry* e;
+	uint8_t* data;
+
+	if (list == NULL || region == NULL || ladder_buff == NULL ||
+	    !ladder_cache_key_init(&k, ladder_buff, hash_size, signer_name,
+		key_hash))
+		return 0;
+	for (e = list->head; e != NULL; e = e->next) {
+		if (e->sid.length == k.sid.length &&
+		    memcmp(e->sid.id, k.sid.id, k.sid.length) == 0 &&
+		    e->signer_name.length == k.signer_name.length &&
+		    memcmp(e->signer_name.labels, k.signer_name.labels,
+			k.signer_name.length) == 0 &&
+		    memcmp(e->key_hash, k.key_hash,
+			LADDER_CACHE_KEY_HASH_LEN) == 0 &&
+		    memcmp(e->tail_hash, k.tail_hash,
+			LADDER_CACHE_TAIL_HASH_LEN) == 0)
+			return 0;
+	}
+	e = (struct mtl_ladder_entry*)regional_alloc(region, sizeof(*e));
+	if (e == NULL)
+		return 0;
+	memset(e, 0, sizeof(*e));
+	data = (uint8_t*)regional_alloc(region, ladder_buff->buffer_position);
+	if (data == NULL)
+		return 0;
+	memcpy(data, ladder_buff->buffer_data, ladder_buff->buffer_position);
+	e->sid = k.sid;
+	e->signer_name = k.signer_name;
+	memcpy(e->key_hash, k.key_hash, LADDER_CACHE_KEY_HASH_LEN);
+	memcpy(e->tail_hash, k.tail_hash, LADDER_CACHE_TAIL_HASH_LEN);
+	e->ladder_len = ladder_buff->buffer_position;
+	e->ladder_data = data;
+	e->next = list->head;
+	list->head = e;
+	return 1;
+}
+
+int ladder_local_exists(struct mtl_ladder_list* list, MTLLIB_BUFFER* ladder_buff,
+	size_t hash_size, struct domain_name* signer_name,
+	const uint8_t* key_hash)
+{
+	struct ladder_cache_key k;
+	struct mtl_ladder_entry* e;
+
+	if (list == NULL || ladder_buff == NULL ||
+	    !ladder_cache_key_init(&k, ladder_buff, hash_size, signer_name,
+		key_hash))
+		return 0;
+	for (e = list->head; e != NULL; e = e->next) {
+		if (e->sid.length == k.sid.length &&
+		    memcmp(e->sid.id, k.sid.id, k.sid.length) == 0 &&
+		    e->signer_name.length == k.signer_name.length &&
+		    memcmp(e->signer_name.labels, k.signer_name.labels,
+			k.signer_name.length) == 0 &&
+		    memcmp(e->key_hash, k.key_hash,
+			LADDER_CACHE_KEY_HASH_LEN) == 0 &&
+		    memcmp(e->tail_hash, k.tail_hash,
+			LADDER_CACHE_TAIL_HASH_LEN) == 0)
+			return 1;
+	}
 	return 0;
 }
 
-/**
- * Given a ladder cache and a series ID, get the cached ladder
- *
- * @param l: the ladder cache
- * @param sid: MTL series identifier
- * @param hash_size: length in bytes of the hash (aka security parameter) 
- * @return: copy of the ladder, or NULL if no ladder. The caller frees it with mtllib_buffer_free.
- */
-MTLLIB_BUFFER* 
-ladder_cache_find_ladder(struct ladder_cache *l, SERIESID* sid, size_t hash_size, struct domain_name *signer_name)
+int ladder_local_verify_condensed(struct mtl_ladder_list* list, SERIESID* sid,
+	struct domain_name* signer_name, const uint8_t* key_hash,
+	MTLLIB_CTX* ctx, MTLLIB_BUFFER* msg, MTLLIB_BUFFER* sig,
+	int* candidates)
 {
-	MTLLIB_BUFFER *cache_ladder = NULL;
-	struct lruhash_entry *e = NULL;
-	struct ladder_cache_key cache_key;
+	struct mtl_ladder_entry* e;
+	int tried = 0;
 
-	if ((sid == NULL) || (l == NULL) || (signer_name == NULL))
-	{
-		return NULL;
-	}
-
-	cache_key.sid = *sid;
-	cache_key.signer_name = *signer_name;
-
-	// Compute hashtable hint
-	hashvalue_type h = hashlittle(cache_key.signer_name.labels, cache_key.signer_name.length, 0xaa);
-
-	/* looks up item with a readlock - no editing! */
-	if ((e = slabhash_lookup(&l->table, h, &cache_key, 0)) != 0)
-	{
-		/* copy while locked: the entry can be replaced or evicted by another thread
-		 * as soon as the lock is released. */
-		MTLLIB_BUFFER *cached = (MTLLIB_BUFFER *)e->data;
-		if (mtllib_buffer_initialize(&cache_ladder, cached->buffer_position, NULL) == MTLLIB_OK) {
-			memcpy(cache_ladder->buffer_data, cached->buffer_data, cached->buffer_position);
-			cache_ladder->buffer_position = cached->buffer_position;
-		} else {
-			cache_ladder = NULL;
+	if (list == NULL || sid == NULL || signer_name == NULL ||
+	    key_hash == NULL || ctx == NULL || msg == NULL || sig == NULL)
+		return 0;
+	for (e = list->head; e != NULL; e = e->next) {
+		MTLLIB_BUFFER view;
+		if (e->sid.length != sid->length ||
+		    memcmp(e->sid.id, sid->id, sid->length) != 0 ||
+		    e->signer_name.length != signer_name->length ||
+		    memcmp(e->signer_name.labels, signer_name->labels,
+			signer_name->length) != 0 ||
+		    memcmp(e->key_hash, key_hash,
+			LADDER_CACHE_KEY_HASH_LEN) != 0)
+			continue;
+		tried++;
+		memset(&view, 0, sizeof(view));
+		view.buffer_type = MTLLIB_EXTERNAL_BUFFER;
+		view.buffer_data = e->ladder_data;
+		view.buffer_length = e->ladder_len;
+		view.buffer_position = e->ladder_len;
+		if (mtllib_verify(ctx, msg, sig, &view, NULL) == MTLLIB_OK) {
+			if (candidates != NULL)
+				*candidates += tried;
+			return 1;
 		}
-		lock_rw_unlock(&e->lock);
 	}
-	return cache_ladder;
+	if (candidates != NULL)
+		*candidates += tried;
+	return 0;
 }
 
 /**
@@ -432,7 +733,8 @@ ladder_cache_sizefunc(void *key, void *data)
 	cache_entry_size += ladder->buffer_position;
 
 	// Plus the size of the memory locks
-	cache_entry_size += lock_get_mem(&key->entry.lock);
+	cache_entry_size += lock_get_mem(
+		&((struct ladder_cache_key*)key)->entry.lock);
 
 	return cache_entry_size;
 }
@@ -492,7 +794,17 @@ int ladder_cache_compare(void *k1, void *k2)
 		return x < 0 ? -1 : 1;
 	}
 
-	// If neither SIDs nor Signer names mismatch, the keys are equal
+	if (memcmp(key1->key_hash, key2->key_hash,
+		sizeof(key1->key_hash)) != 0) {
+		return memcmp(key1->key_hash, key2->key_hash,
+			sizeof(key1->key_hash)) < 0 ? -1 : 1;
+	}
+	if (memcmp(key1->tail_hash, key2->tail_hash,
+		sizeof(key1->tail_hash)) != 0) {
+		return memcmp(key1->tail_hash, key2->tail_hash,
+			sizeof(key1->tail_hash)) < 0 ? -1 : 1;
+	}
+	// If SIDs, signer names, key and tail hashes match, the keys are equal
 	return 0;
 }
 
@@ -545,8 +857,8 @@ ladder_cache_is_ladder_equal(MTLLIB_BUFFER *ladder_one, MTLLIB_BUFFER *ladder_tw
 		return 0;
 	}
 
-	if((ladder_one->buffer_type != ladder_two->buffer_type) ||
-	   (ladder_one->buffer_position != ladder_two->buffer_position)) {
+	if(ladder_one->buffer_data == NULL || ladder_two->buffer_data == NULL ||
+	   ladder_one->buffer_position != ladder_two->buffer_position) {
 		return 0;
 	}
 

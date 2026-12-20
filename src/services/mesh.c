@@ -2432,6 +2432,17 @@ mesh_stats_clear(struct mesh_area* mesh)
 	memset(mesh->rrsig_resp_mixed, 0, sizeof(mesh->rrsig_resp_mixed));
 	memset(&mesh->rrsig_alg_count[0], 0, sizeof(mesh->rrsig_alg_count));
 	memset(&mesh->rrsig_alg_bytes[0], 0, sizeof(mesh->rrsig_alg_bytes));
+	mesh->mtl_ladder_full = 0;
+	mesh->mtl_ladder_cached = 0;
+	mesh->mtl_ladder_inner = 0;
+	mesh->mtl_ladder_inner_fail = 0;
+	mesh->mtl_condensed_verify = 0;
+	mesh->mtl_condensed_candidates = 0;
+	mesh->mtl_condensed_fail = 0;
+	mesh->mtl_proof_verify = 0;
+	mesh->mtl_preverify_scan = 0;
+	mesh->mtl_preverify_carriers = 0;
+	mesh->mtl_parse_reject = 0;
 
 	mesh->ans_expired = 0;
 	mesh->ans_cachedb = 0;

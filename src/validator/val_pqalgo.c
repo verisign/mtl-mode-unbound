@@ -41,11 +41,11 @@
  * These functions take raw data buffers, formatted for crypto verification,
  * and do the library calls (for post-quantum signature algorithms).
  */
+#include "config.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 
-#include "config.h"
 /* packed_rrset on top to define enum types (forced by c99 standard) */
 #include "util/data/packed_rrset.h"
 #include "validator/val_pqalgo.h"
@@ -61,6 +61,12 @@
 
 #include <mtllib/mtllib.h>
 #include <ctype.h>
+#include "util/data/msgreply.h"
+#include "util/data/dname.h"
+#include "util/regional.h"
+#include "services/mesh.h"
+#include "validator/val_kentry.h"
+#include "validator/validator.h"
 
 /**
  * Check if the algorithm is a post-quantum algorithm
@@ -78,7 +84,7 @@ pqalgo_is_post_quantum_algorithm(int algo)
 
 /**
  * Check if the algorithm uses OpenSSL to verify a
- * standlone (non-MTL) algorithm.
+ * standalone (non-MTL) algorithm.
  * @param algo: DNSKEY algorithm.
  * @return 1 if it is and 0 if it is not
  */
@@ -97,16 +103,15 @@ pqalgo_is_openssl_algorithm(int algo)
  * @param algo: DNSKEY algorithm.
  * @return the name or NULL if not standalone
  */
- const char*
- pqalgo_get_openssl_name(int algo)
- {
+const char*
+pqalgo_get_openssl_name(int algo)
+{
     PQC_DNSSEC_ALGOS* alg = val_algo_id_props(algo);
     if ((alg != NULL) && (alg->library == ALGO_OPENSSL)) {
         return alg->name;
     }
     return NULL;
- }
-
+}
 
 /**
  * Check if the algorithm is a MTL mode algorithm
@@ -153,37 +158,239 @@ pqalgo_get_pqc_key_size(int algo)
     return 0;
 }
 
+static uint16_t
+pqalgo_mtl_be16(const unsigned char *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t
+pqalgo_mtl_be32(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t
+pqalgo_mtl_be64(const unsigned char *p)
+{
+    return ((uint64_t)pqalgo_mtl_be32(p) << 32) |
+           (uint64_t)pqalgo_mtl_be32(p + 4);
+}
+
+static int
+pqalgo_mtl_key_hash(const unsigned char *key, size_t keylen,
+                    unsigned char out[32])
+{
+    if (key == NULL || keylen == 0 || out == NULL)
+        return 0;
+    secalgo_hash_sha256((unsigned char *)key, keylen, out);
+    return 1;
+}
+
+static uint32_t
+pqalgo_mtl_expected_inner_len(uint8_t algo)
+{
+    switch(algo) {
+    case 19:  /* MTL-ML-DSA-44 */
+        return 2420;
+    case 110: /* MTL-ML-DSA-65 */
+        return 3309;
+    case 111: /* MTL-ML-DSA-87 */
+        return 4627;
+    case 113: /* MTL-SLH-DSA-SHAKE-128s */
+        return 7856;
+    default:
+        return 0;
+    }
+}
+
+#define PQALGO_STAT_INC(env, field) do { \
+        if((env) != NULL && (env)->mesh != NULL) \
+            (env)->mesh->field++; \
+    } while(0)
+
+#define PQALGO_STAT_ADD(env, field, val) do { \
+        if((env) != NULL && (env)->mesh != NULL) \
+            (env)->mesh->field += (val); \
+    } while(0)
+
 /**
- * Check if the MTL signature is a full signature (codensed, signed ladder)
- * which is determined by length.
+ * Validate the draft 07 MTL signature wire structure.
  * @param sig: the RRSIG data buffer with the signature
- * @param siglen: length of the signature
+ * @param siglen: length of the signature buffer
+ * @param hash_size: MTL hash size for the algorithm
+ * @param expected_inner_len: expected inner ML-DSA signature length, or 0
+ * @return -1 malformed, 0 condensed signature only, 1 full signature
+ */
+static int
+pqalgo_mtl_signature_kind(unsigned char *sig, size_t siglen,
+                          uint16_t hash_size, uint32_t expected_inner_len)
+{
+    size_t off;
+    size_t condensed_len;
+    size_t tail_len;
+    size_t ladder_len;
+    size_t rung_off;
+    size_t inner_off;
+    uint16_t sib_count;
+    uint16_t ladder_flags;
+    uint16_t rung_count;
+    uint16_t i;
+    uint32_t inner_len;
+    uint64_t left_index;
+    uint64_t right_index;
+    uint64_t prev_right = 0;
+    uint64_t leaf_index;
+    uint64_t rung_left;
+    uint64_t rung_right;
+    uint64_t expected_size;
+    size_t idx_off;
+
+    if (sig == NULL || hash_size == 0 || siglen < 2)
+    {
+        return -1;
+    }
+    /* Draft 07 condensed Flags MUST be 0x0000. */
+    if (sig[0] != 0 || sig[1] != 0)
+    {
+        return -1;
+    }
+    if (siglen < 2 + 3 * (size_t)hash_size + 24 + 2)
+    {
+        return -1;
+    }
+    /* Flags (2) + SID (2*hash) + Randomizer (hash) + 3 indexes (24). */
+    off = 2 + 3 * (size_t)hash_size + 24;
+    idx_off = 2 + 3 * (size_t)hash_size;
+    leaf_index = pqalgo_mtl_be64(sig + idx_off);
+    rung_left = pqalgo_mtl_be64(sig + idx_off + 8);
+    rung_right = pqalgo_mtl_be64(sig + idx_off + 16);
+    sib_count = pqalgo_mtl_be16(sig + off);
+    off += 2;
+    if (sib_count > 64)
+    {
+        return -1;
+    }
+    if (rung_right < rung_left)
+    {
+        return -1;
+    }
+    if (sib_count == 64)
+    {
+        if (rung_left != 0 || rung_right != UINT64_MAX)
+        {
+            return -1;
+        }
+    }
+    else
+    {
+        expected_size = (uint64_t)1 << sib_count;
+        if (rung_right - rung_left != expected_size - 1 ||
+            leaf_index < rung_left || leaf_index > rung_right)
+        {
+            return -1;
+        }
+    }
+    if ((size_t)sib_count > ((size_t)-1 - off) / hash_size)
+    {
+        return -1;
+    }
+    condensed_len = off + (size_t)sib_count * hash_size;
+    if (siglen < condensed_len)
+    {
+        return -1;
+    }
+    if (siglen == condensed_len)
+    {
+        return 0;
+    }
+
+    /* Any octets after the condensed signature MUST form exactly one ladder. */
+    tail_len = siglen - condensed_len;
+    if (tail_len < 2 + 2 * (size_t)hash_size + 2 + 4)
+    {
+        return -1;
+    }
+    ladder_flags = pqalgo_mtl_be16(sig + condensed_len);
+    if (ladder_flags != 0)
+    {
+        return -1;
+    }
+    if (memcmp(sig + 2, sig + condensed_len + 2,
+               2 * (size_t)hash_size) != 0)
+    {
+        return -1;
+    }
+    rung_count = pqalgo_mtl_be16(sig + condensed_len + 2 +
+                                 2 * (size_t)hash_size);
+    if (rung_count == 0)
+    {
+        return -1;
+    }
+    if ((size_t)rung_count > (((size_t)-1 - (2 + 2 * (size_t)hash_size + 2)) /
+                              (16 + (size_t)hash_size)))
+    {
+        return -1;
+    }
+    ladder_len = 2 + 2 * (size_t)hash_size + 2 +
+                 (size_t)rung_count * (16 + (size_t)hash_size);
+    if (tail_len < ladder_len + 4)
+    {
+        return -1;
+    }
+    rung_off = condensed_len + 2 + 2 * (size_t)hash_size + 2;
+    for (i = 0; i < rung_count; i++)
+    {
+        left_index = pqalgo_mtl_be64(sig + rung_off);
+        right_index = pqalgo_mtl_be64(sig + rung_off + 8);
+        if (left_index > right_index ||
+            (i > 0 && left_index <= prev_right))
+        {
+            return -1;
+        }
+        prev_right = right_index;
+        rung_off += 16 + (size_t)hash_size;
+    }
+    inner_off = condensed_len + ladder_len;
+    inner_len = pqalgo_mtl_be32(sig + inner_off);
+    if (inner_len == 0)
+    {
+        return -1;
+    }
+    if (expected_inner_len != 0 && inner_len != expected_inner_len)
+    {
+        return -1;
+    }
+    if ((size_t)inner_len > siglen - inner_off - 4)
+    {
+        return -1;
+    }
+    if (inner_off + 4 + (size_t)inner_len != siglen)
+    {
+        return -1;
+    }
+    return 1;
+}
+
+/**
+ * Check if the draft 07 MTL signature includes a valid signed ladder.
+ * @param sig: the RRSIG data buffer with the signature
+ * @param siglen: length of the signature buffer
  * @param algo_id: The DNSSEC algorithm ID for this signature
- * @return 1 if it is and 0 if it is not
+ * @return 1 if a valid signed ladder follows the condensed signature, 0 otherwise
  */
 uint8_t
 pqalgo_verify_mtl_full_signature(unsigned char *sig, size_t siglen, uint8_t algo_id)
 {
-#ifdef PQC_ALGO_MTL_ENABLED
-    if (!pqalgo_is_mtl_mode_algorithm(algo_id)) {
+    uint16_t hash_size;
+    if(!pqalgo_is_mtl_mode_algorithm(algo_id))
         return 0;
-    }
-
-    MTLLIB_BUFFER *sig_buffer = NULL;
-    size_t condensed_len = 0;
-    if ((sig == NULL) || (siglen == 0)) {
+    hash_size = pqalgo_get_mtl_sec_param(algo_id);
+    if(hash_size == 0)
         return 0;
-    }
-    if (mtllib_buffer_initialize(&sig_buffer, siglen, sig) != MTLLIB_OK) {
-        return 0;
-    }
-    uint16_t hash_size = val_algo_get_hash_size(algo_id);
-    condensed_len = mtllib_sig_buffer_condensed_sig_len(sig_buffer, hash_size);
-    mtllib_buffer_free(sig_buffer);
-    return ((condensed_len > 0) && (condensed_len < siglen)) ? 1 : 0;
-#else
-    return 0;
-#endif
+    return pqalgo_mtl_signature_kind(sig, siglen, hash_size,
+        pqalgo_mtl_expected_inner_len(algo_id)) == 1;
 }
 
 #ifdef PQC_ALGO_MTL_ENABLED
@@ -191,32 +398,60 @@ pqalgo_verify_mtl_full_signature(unsigned char *sig, size_t siglen, uint8_t algo
  * Extract the Signer's Name field from an rrsig
  */
 struct domain_name * pqalgo_get_rrsig_signers_name(sldns_buffer * rrsig) {
-    static size_t RRSET_SIGNERSNAME_OFFSET = 18; // Offset for parsing signer_name. Signer's Name field starts at byte 18 (zero-indexed).
+    static size_t RRSET_SIGNERSNAME_OFFSET = 18;
     struct domain_name *signer_name;
-    uint8_t label_length = 0;
+    size_t limit, pos = 0;
 
-    if (rrsig == NULL) {
+    if (rrsig == NULL)
         return NULL;
-    }
-
-    if ((signer_name = malloc(sizeof(struct domain_name))) == NULL) {
+    limit = sldns_buffer_limit(rrsig);
+    if (limit < RRSET_SIGNERSNAME_OFFSET + 1)
         return NULL;
+    signer_name = malloc(sizeof(struct domain_name));
+    if (signer_name == NULL)
+        return NULL;
+    while (RRSET_SIGNERSNAME_OFFSET + pos < limit) {
+        uint8_t label_length = sldns_buffer_read_u8_at(rrsig,
+            RRSET_SIGNERSNAME_OFFSET + pos);
+        if (label_length == 0) {
+            size_t p;
+            uint8_t *labels;
+            if (pos + 1 >= sizeof(signer_name->labels)) {
+                free(signer_name);
+                return NULL;
+            }
+            signer_name->length = (uint8_t)(pos + 1);
+            sldns_buffer_read_at(rrsig, RRSET_SIGNERSNAME_OFFSET,
+                signer_name->labels, signer_name->length);
+            labels = signer_name->labels;
+            p = 0;
+            while (p < signer_name->length) {
+                uint8_t l = labels[p++];
+                uint8_t j;
+                if (l == 0)
+                    break;
+                if (l > 63 || p + l > signer_name->length) {
+                    free(signer_name);
+                    return NULL;
+                }
+                for (j = 0; j < l; j++) {
+                    if (labels[p + j] >= 'A' && labels[p + j] <= 'Z')
+                        labels[p + j] = (uint8_t)(labels[p + j] + 32);
+                }
+                p += l;
+            }
+            signer_name->labels[signer_name->length] = '\0';
+            return signer_name;
+        }
+        if (label_length > 63 ||
+            pos + 1 + label_length >= sizeof(signer_name->labels)) {
+            free(signer_name);
+            return NULL;
+        }
+        pos += 1 + label_length;
     }
-
-    signer_name->length = 0;
-    while ((label_length = sldns_buffer_read_u8_at(rrsig, RRSET_SIGNERSNAME_OFFSET + signer_name->length)) != 0x00) { // Labels end with null terminator byte
-        signer_name->length += label_length + 1; // +1 to also include the length byte
-    }
-    signer_name->length++; // Include Null terminator
-    sldns_buffer_read_at(rrsig, RRSET_SIGNERSNAME_OFFSET, signer_name->labels, signer_name->length);
-    
-    for (int i = 0; i<signer_name->length; i++) {
-        // Cast to unsigned char to prevent undefined behavior with negative char values
-        signer_name->labels[i] = (char)tolower((unsigned char)signer_name->labels[i]);
-    }
-    signer_name->labels[signer_name->length] = '\0';
-
-    return signer_name;
+    free(signer_name);
+    return NULL;
 }
 
 /**
@@ -241,65 +476,139 @@ pqalgo_verify_rrsig_mtl_raw(unsigned char *sig, size_t siglen,
     MTLLIB_STATUS result = MTLLIB_OK;
     MTLLIB_BUFFER* pubkey = NULL;
     MTLLIB_BUFFER* rrset_buff = NULL;
-
+    MTLLIB_BUFFER* matched = NULL;
+    struct domain_name *signer_name = NULL;
+    unsigned char key_hash[32];
+    uint16_t hash_size;
+    uint32_t expected_inner_len;
+    int kind, cached, attempted = 0;
+    int candidates = 0;
 
     if ((sig == NULL) || (siglen == 0) || (rrset == NULL) ||
-        (key == NULL) || (keylen == 0) ||
+        (key == NULL) || (keylen == 0) || (env == NULL) ||
         (!pqalgo_is_mtl_mode_algorithm(algo)))
     {
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
-
-    // Get the public key from the parameters
     PQC_DNSSEC_ALGOS* alg = val_algo_id_props(algo);
     if(alg == NULL) {
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
-    uint16_t hash_size = mtllib_sig_buffer_get_hash_size(alg->name);
+    hash_size = pqalgo_get_mtl_sec_param(algo);
     if(hash_size == 0) {
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
-
-    if (mtllib_buffer_initialize(&auth_buffer, siglen, sig) != MTLLIB_OK) {
-        return LDNS_STATUS_MEM_ERR;
-    }
-    if (mtllib_sig_buffer_get_sid(auth_buffer, hash_size, &sid) != MTLLIB_OK) {
-        return LDNS_STATUS_MEM_ERR;
-    }
-    if(mtllib_buffer_initialize(&pubkey, keylen, key) != MTLLIB_OK) {
+    expected_inner_len = pqalgo_mtl_expected_inner_len(algo);
+    kind = pqalgo_mtl_signature_kind(sig, siglen, hash_size,
+        expected_inner_len);
+    if (kind < 0) {
+        PQALGO_STAT_INC(env, mtl_parse_reject);
         return LDNS_STATUS_CRYPTO_BOGUS;
-    }        
-    if (mtllib_pubkey_from_buffer(alg->name, &mtl_ctx, pubkey, sid.id) != MTLLIB_OK) 
-    {
-        mtllib_buffer_free(pubkey);
+    }
+    if (!pqalgo_mtl_key_hash(key, keylen, key_hash))
+        return LDNS_STATUS_CRYPTO_BOGUS;
+
+    if (mtllib_buffer_initialize(&auth_buffer, siglen, sig) != MTLLIB_OK)
         return LDNS_STATUS_MEM_ERR;
+    if (mtllib_sig_buffer_get_sid(auth_buffer, hash_size, &sid) != MTLLIB_OK) {
+        mtllib_buffer_free(auth_buffer);
+        return LDNS_STATUS_CRYPTO_BOGUS;
+    }
+    if (mtllib_buffer_initialize(&pubkey, keylen, key) != MTLLIB_OK) {
+        mtllib_buffer_free(auth_buffer);
+        return LDNS_STATUS_MEM_ERR;
+    }
+    if (mtllib_pubkey_from_buffer(alg->name, &mtl_ctx, pubkey, sid.id) != MTLLIB_OK) {
+        mtllib_buffer_free(pubkey);
+        mtllib_buffer_free(auth_buffer);
+        return LDNS_STATUS_CRYPTO_BOGUS;
     }
     mtllib_buffer_free(pubkey);
 
-    // Look for a ladder in cache that may work
-    struct domain_name *signer_name = pqalgo_get_rrsig_signers_name(rrset);
-    MTLLIB_BUFFER* ladder = ladder_cache_find_ladder(env->ladder_cache, &sid, hash_size, signer_name);
-
-    if(mtllib_buffer_initialize(&rrset_buff, sldns_buffer_limit(rrset), sldns_buffer_begin(rrset))) {
-        mtllib_buffer_free(rrset_buff);
+    signer_name = pqalgo_get_rrsig_signers_name(rrset);
+    if (signer_name == NULL) {
+        mtllib_key_free(mtl_ctx);
+        mtllib_buffer_free(auth_buffer);
+        return LDNS_STATUS_CRYPTO_BOGUS;
+    }
+    if (mtllib_buffer_initialize(&rrset_buff, sldns_buffer_limit(rrset),
+            sldns_buffer_begin(rrset)) != MTLLIB_OK) {
+        mtllib_key_free(mtl_ctx);
         mtllib_buffer_free(auth_buffer);
         free(signer_name);
         return LDNS_STATUS_MEM_ERR;
     }
 
-    // Try to verify the signature
-    result = mtllib_verify(mtl_ctx, rrset_buff, auth_buffer, ladder, NULL);        
+    if (env->mtl_ladders != NULL &&
+        ladder_local_verify_condensed(env->mtl_ladders, &sid, signer_name,
+            key_hash, mtl_ctx, rrset_buff, auth_buffer, &candidates)) {
+        if (candidates > 0) {
+            PQALGO_STAT_ADD(env, mtl_proof_verify, candidates);
+            PQALGO_STAT_ADD(env, mtl_condensed_candidates, candidates);
+        }
+        mtllib_buffer_free(rrset_buff);
+        mtllib_buffer_free(auth_buffer);
+        mtllib_key_free(mtl_ctx);
+        free(signer_name);
+        return LDNS_STATUS_OK;
+    }
+    if (candidates > 0) {
+        PQALGO_STAT_ADD(env, mtl_proof_verify, candidates);
+        PQALGO_STAT_ADD(env, mtl_condensed_candidates, candidates);
+    }
+    cached = ladder_cache_verify_condensed(env->ladder_cache, &sid, hash_size,
+        signer_name, key_hash, mtl_ctx, rrset_buff, auth_buffer, &matched,
+        &attempted);
+    if (attempted > 0) {
+        PQALGO_STAT_ADD(env, mtl_proof_verify, attempted);
+        PQALGO_STAT_ADD(env, mtl_condensed_candidates, attempted);
+    }
+    if (cached == 1) {
+        if (matched != NULL) {
+            if (env->mtl_ladders != NULL && env->mtl_ladder_region != NULL)
+                ladder_local_add(env->mtl_ladders, env->mtl_ladder_region,
+                    matched, hash_size, signer_name, key_hash);
+            mtllib_buffer_free(matched);
+        }
+        mtllib_buffer_free(rrset_buff);
+        mtllib_buffer_free(auth_buffer);
+        mtllib_key_free(mtl_ctx);
+        free(signer_name);
+        return LDNS_STATUS_OK;
+    }
+    if (cached < 0 && kind == 0) {
+        PQALGO_STAT_INC(env, mtl_condensed_fail);
+        mtllib_buffer_free(rrset_buff);
+        mtllib_buffer_free(auth_buffer);
+        mtllib_key_free(mtl_ctx);
+        free(signer_name);
+        return LDNS_STATUS_CRYPTO_BOGUS;
+    }
+    if (kind == 0) {
+        mtllib_buffer_free(rrset_buff);
+        mtllib_buffer_free(auth_buffer);
+        mtllib_key_free(mtl_ctx);
+        free(signer_name);
+        return LDNS_STATUS_CRYPTO_EXTEND;
+    }
+
+    /* Full signature whose tail was not already authenticated: verify the
+     * embedded signed ladder and proof together. */
+    PQALGO_STAT_INC(env, mtl_proof_verify);
+    PQALGO_STAT_INC(env, mtl_ladder_inner);
+    result = mtllib_verify(mtl_ctx, rrset_buff, auth_buffer, NULL, NULL);
+    if(result != MTLLIB_OK && result != MTLLIB_OK_VALIDATED_LADDER)
+        PQALGO_STAT_INC(env, mtl_ladder_inner_fail);
 
     mtllib_buffer_free(rrset_buff);
     mtllib_buffer_free(auth_buffer);
-    mtllib_buffer_free(ladder);
     mtllib_key_free(mtl_ctx);
     free(signer_name);
 
     if (result == MTLLIB_NO_LADDER) {
         return LDNS_STATUS_CRYPTO_EXTEND;
     } else if ((result == MTLLIB_OK) || (result == MTLLIB_OK_VALIDATED_LADDER)) {
-         return LDNS_STATUS_OK;
+        return LDNS_STATUS_OK;
     }
     return LDNS_STATUS_CRYPTO_BOGUS;
 }
@@ -327,77 +636,96 @@ pqalgo_verify_rrsig_mtl_ladder(unsigned char *sig, size_t siglen,
     MTLLIB_BUFFER* auth_buffer = NULL;
     MTLLIB_BUFFER* ladder_buffer = NULL;
     MTLLIB_BUFFER* key_buffer = NULL;
+    unsigned char key_hash[32];
+    uint16_t hash_size;
+    uint32_t expected_inner_len;
 
     if ((sig == NULL) || (siglen == 0) ||
-        (key == NULL) || (keylen == 0) ||
-        (!pqalgo_is_mtl_mode_algorithm(algo)))
+        (key == NULL) || (keylen == 0) || (signer_name == NULL) ||
+        (env == NULL) || (!pqalgo_is_mtl_mode_algorithm(algo)))
     {
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
-
-    // Get the public key from the parameters
     PQC_DNSSEC_ALGOS* alg = val_algo_id_props(algo);
     if(alg == NULL) {
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
-    uint16_t hash_size = mtllib_sig_buffer_get_hash_size(alg->name);
+    hash_size = pqalgo_get_mtl_sec_param(algo);
     if(hash_size == 0) {
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
-
+    expected_inner_len = pqalgo_mtl_expected_inner_len(algo);
+    if (pqalgo_mtl_signature_kind(sig, siglen, hash_size,
+            expected_inner_len) != 1) {
+        PQALGO_STAT_INC(env, mtl_parse_reject);
+        return LDNS_STATUS_CRYPTO_BOGUS;
+    }
+    PQALGO_STAT_INC(env, mtl_ladder_full);
+    if (!pqalgo_mtl_key_hash(key, keylen, key_hash)) {
+        return LDNS_STATUS_CRYPTO_BOGUS;
+    }
     if (mtllib_buffer_initialize(&auth_buffer, siglen, sig) != MTLLIB_OK) {
         return LDNS_STATUS_MEM_ERR;
     }
     auth_buffer->buffer_position = siglen;
     if (mtllib_sig_buffer_get_sid(auth_buffer, hash_size, &sid) != MTLLIB_OK) {
-        return LDNS_STATUS_MEM_ERR;
+        mtllib_buffer_free(auth_buffer);
+        return LDNS_STATUS_CRYPTO_BOGUS;
     }
     if (mtllib_buffer_initialize(&key_buffer, keylen, key) != MTLLIB_OK) {
+        mtllib_buffer_free(auth_buffer);
         return LDNS_STATUS_MEM_ERR;
     }
-    if (mtllib_pubkey_from_buffer(alg->name, &mtl_ctx, key_buffer, sid.id) != MTLLIB_OK) 
+    if (mtllib_pubkey_from_buffer(alg->name, &mtl_ctx, key_buffer, sid.id) != MTLLIB_OK)
     {
         mtllib_buffer_free(key_buffer);
+        mtllib_buffer_free(auth_buffer);
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
     mtllib_buffer_free(key_buffer);
 
     condensed_len = mtllib_sig_buffer_condensed_sig_len(auth_buffer, hash_size);
-    if(condensed_len == 0) {
+    if(condensed_len == 0 || condensed_len >= siglen) {
+        mtllib_key_free(mtl_ctx);
         mtllib_buffer_free(auth_buffer);
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
-
-    // extend the mtllib_buffer to change the starting point
     mtllib_buffer_free(auth_buffer);
-    
-    size_t ladder_offset = condensed_len;
-   if (ladder_offset >= siglen) { 
-        // condensed only, no signed ladder present
+
+    if (mtllib_buffer_initialize(&ladder_buffer, siglen-condensed_len,
+            &sig[condensed_len]) != MTLLIB_OK) {
         mtllib_key_free(mtl_ctx);
-        return LDNS_STATUS_CRYPTO_BOGUS;
-    }    
-    if (mtllib_buffer_initialize(&ladder_buffer, siglen-ladder_offset, &sig[ladder_offset]) != MTLLIB_OK) {
         return LDNS_STATUS_MEM_ERR;
     }
 
-    // If the ladder is already cached, then we don't need to verify the signature again
-    if (ladder_cache_ladder_exists(env->ladder_cache, ladder_buffer, hash_size, signer_name))
-    {
+    if (ladder_cache_ladder_exists(env->ladder_cache, ladder_buffer,
+            hash_size, signer_name, key_hash) ||
+        (env->mtl_ladders != NULL &&
+         ladder_local_exists(env->mtl_ladders, ladder_buffer, hash_size,
+            signer_name, key_hash))) {
+        PQALGO_STAT_INC(env, mtl_ladder_cached);
+        if (env->mtl_ladders != NULL && env->mtl_ladder_region != NULL)
+            ladder_local_add(env->mtl_ladders, env->mtl_ladder_region,
+                ladder_buffer, hash_size, signer_name, key_hash);
         mtllib_key_free(mtl_ctx);
         mtllib_buffer_free(ladder_buffer);
         return LDNS_STATUS_OK;
     }
 
-    // If the ladder is new/updated, verify the signature then update the cache
+    PQALGO_STAT_INC(env, mtl_ladder_inner);
     if(mtllib_verify_signed_ladder(mtl_ctx, ladder_buffer) != MTLLIB_OK) {
-        mtllib_buffer_free(ladder_buffer);    
-        mtllib_key_free(mtl_ctx);        
+        PQALGO_STAT_INC(env, mtl_ladder_inner_fail);
+        mtllib_buffer_free(ladder_buffer);
+        mtllib_key_free(mtl_ctx);
         return LDNS_STATUS_CRYPTO_BOGUS;
     }
 
-    ladder_cache_update(env->ladder_cache, ladder_buffer, hash_size, signer_name);
-    mtllib_buffer_free(ladder_buffer);    
+    ladder_cache_update(env->ladder_cache, ladder_buffer, hash_size,
+        signer_name, key_hash);
+    if (env->mtl_ladders != NULL && env->mtl_ladder_region != NULL)
+        ladder_local_add(env->mtl_ladders, env->mtl_ladder_region,
+            ladder_buffer, hash_size, signer_name, key_hash);
+    mtllib_buffer_free(ladder_buffer);
     mtllib_key_free(mtl_ctx);
 
     return LDNS_STATUS_OK;
@@ -423,7 +751,8 @@ uint8_t pqalgo_verify_rrsig(sldns_buffer *buf, unsigned char *sig,
     uint8_t status;
     struct domain_name *signer_name;
 
-    if ((buf == NULL) || (sig == NULL) || (siglen == 0) || (key == NULL) || (keylen == 0))
+    if ((buf == NULL) || (sig == NULL) || (siglen == 0) ||
+        (key == NULL) || (keylen == 0) || (env == NULL))
     {
         return sec_status_bogus;
     }
@@ -431,12 +760,27 @@ uint8_t pqalgo_verify_rrsig(sldns_buffer *buf, unsigned char *sig,
     if (pqalgo_is_mtl_mode_algorithm(algo))
     {
         #ifdef PQC_ALGO_MTL_ENABLED
-            // If this is a full signature verify the ladder
-            //    (if it is not already in cache) and cache it
-            if (pqalgo_verify_mtl_full_signature(sig, siglen, algo))
+            uint16_t hash_size = pqalgo_get_mtl_sec_param(algo);
+            uint32_t expected_inner_len = pqalgo_mtl_expected_inner_len(algo);
+            int sig_kind;
+            if (hash_size == 0)
+                return sec_status_bogus;
+            sig_kind = pqalgo_mtl_signature_kind(sig, siglen, hash_size,
+                expected_inner_len);
+            if (sig_kind < 0)
+            {
+                PQALGO_STAT_INC(env, mtl_parse_reject);
+                log_info("MTL signature (%d) - Draft 07 signature format invalid, signature BOGUS.", algo);
+                return sec_status_bogus;
+            }
+            if (sig_kind == 1)
             {
                 signer_name = pqalgo_get_rrsig_signers_name(buf);
-
+                if (signer_name == NULL)
+                {
+                    log_info("MTL signature (%d) - malformed RRSIG signer name.", algo);
+                    return sec_status_bogus;
+                }
                 if (pqalgo_verify_rrsig_mtl_ladder(sig, siglen, key,
                                                 keylen, algo, env, signer_name) != LDNS_STATUS_OK)
                 {
@@ -449,12 +793,18 @@ uint8_t pqalgo_verify_rrsig(sldns_buffer *buf, unsigned char *sig,
             }
             else
             {
+                PQALGO_STAT_INC(env, mtl_condensed_verify);
                 log_info("MTL signature (%d) - No Full Signature", algo);
             }
 
             status = pqalgo_verify_rrsig_mtl_raw(sig, siglen, buf,
                                                     key, keylen, algo, env);
 
+            if (status == LDNS_STATUS_CRYPTO_EXTEND)
+            {
+                log_info("MTL signature (%d) - Condensed Signature needs full ladder.", algo);
+                return sec_status_bogus;
+            }
             if (status != LDNS_STATUS_OK)
             {
                 log_info("MTL signature (%d) - Condensed Signature Verification FAILED, signature BOGUS.", algo);
@@ -476,4 +826,232 @@ uint8_t pqalgo_verify_rrsig(sldns_buffer *buf, unsigned char *sig,
     }
 
     return sec_status_bogus;
+}
+
+
+static uint16_t
+pqalgo_dnskey_keytag(const uint8_t* rdata, size_t rdata_len)
+{
+    uint32_t ac = 0;
+    size_t i;
+    for(i = 0; i < rdata_len; i++) {
+        if((i & 1) != 0)
+            ac += rdata[i];
+        else
+            ac += ((uint32_t)rdata[i]) << 8;
+    }
+    ac += (ac >> 16) & 0xffff;
+    return (uint16_t)(ac & 0xffff);
+}
+
+static int
+pqalgo_dname_from_wire(const uint8_t* wire, size_t max_len,
+    struct domain_name* out)
+{
+    size_t pos = 0;
+    if(wire == NULL || out == NULL || max_len == 0)
+        return 0;
+    while(pos < max_len) {
+        uint8_t l = wire[pos];
+        if(l == 0) {
+            if(pos + 1 >= sizeof(out->labels))
+                return 0;
+            memcpy(out->labels, wire, pos + 1);
+            out->length = (uint8_t)(pos + 1);
+            out->labels[out->length] = '\0';
+            /* Lowercase only label data bytes, not length octets. */
+            pos = 0;
+            while(pos < out->length) {
+                uint8_t ll = out->labels[pos++];
+                uint8_t j;
+                if(ll == 0)
+                    break;
+                if(ll > 63 || pos + ll > out->length)
+                    return 0;
+                for(j = 0; j < ll; j++) {
+                    if(out->labels[pos + j] >= 'A' &&
+                       out->labels[pos + j] <= 'Z')
+                        out->labels[pos + j] = (uint8_t)(out->labels[pos + j] + 32);
+                }
+                pos += ll;
+            }
+            return 1;
+        }
+        if(l > 63 || pos + 1 + l > max_len ||
+           pos + 1 + l >= sizeof(out->labels))
+            return 0;
+        pos += 1 + l;
+    }
+    return 0;
+}
+
+/**
+ * Pre-authenticate full MTL signed ladders in a response message before
+ * RRset validation.  This makes condensed signatures independent of RRSIG
+ * order and keeps authenticated ladders in the query region independently of
+ * global ladder cache eviction.
+ */
+void
+pqalgo_mtl_preverify_message(struct module_env* env, struct reply_info* rep,
+    struct key_entry_key* key_entry, struct regional* region,
+    struct val_qstate* vq)
+{
+#ifdef PQC_ALGO_MTL_ENABLED
+    struct key_entry_data* kd;
+    struct packed_rrset_data* dnskey;
+    size_t i, j;
+    int has_condensed = 0;
+    int any_mtl = 0;
+    int overflow_sids = 0;
+    size_t nsids = 0;
+    struct { uint8_t id[64]; size_t len; } condensed_sids[8];
+    size_t attempted = 0;
+
+    if(env == NULL || rep == NULL || key_entry == NULL || region == NULL ||
+       !key_entry_isgood(key_entry))
+        return;
+    kd = (struct key_entry_data*)key_entry->entry.data;
+    if(kd == NULL || kd->rrset_data == NULL || key_entry->name == NULL ||
+       kd->rrset_type != LDNS_RR_TYPE_DNSKEY)
+        return;
+    dnskey = kd->rrset_data;
+
+    /* Check whether the message contains an MTL condensed signature. */
+    for(i = 0; i < rep->rrset_count; i++) {
+        struct ub_packed_rrset_key* rk = rep->rrsets[i];
+        struct packed_rrset_data* d;
+        if(rk == NULL || (d = (struct packed_rrset_data*)rk->entry.data) == NULL)
+            continue;
+        for(j = d->count; j < d->count + d->rrsig_count; j++) {
+            uint8_t* rd = d->rr_data[j];
+            size_t len = d->rr_len[j];
+            uint8_t algo;
+            size_t dname_len, siglen;
+            uint8_t* sig;
+            uint16_t hash_size;
+            int kind;
+            if(len < 20 || rd == NULL)
+                continue;
+            algo = rd[4];
+            if(!pqalgo_is_mtl_mode_algorithm(algo))
+                continue;
+            any_mtl = 1;
+            dname_len = dname_valid(rd + 20, len - 20);
+            if(dname_len == 0 || 20 + dname_len >= len)
+                continue;
+            sig = rd + 20 + dname_len;
+            siglen = len - 20 - dname_len;
+            hash_size = pqalgo_get_mtl_sec_param(algo);
+            if(hash_size == 0)
+                continue;
+            kind = pqalgo_mtl_signature_kind(sig, siglen, hash_size,
+                pqalgo_mtl_expected_inner_len(algo));
+            if(kind == 0) {
+                size_t sid_len = 2 * (size_t)hash_size;
+                size_t k;
+                has_condensed = 1;
+                for(k = 0; k < nsids; k++) {
+                    if(condensed_sids[k].len == sid_len &&
+                       memcmp(condensed_sids[k].id, sig + 2, sid_len) == 0)
+                        break;
+                }
+                if(k == nsids) {
+                    if(nsids < sizeof(condensed_sids) /
+                        sizeof(condensed_sids[0]) && sid_len <= 64) {
+                        memcpy(condensed_sids[nsids].id, sig + 2, sid_len);
+                        condensed_sids[nsids].len = sid_len;
+                        nsids++;
+                    } else {
+                        overflow_sids = 1;
+                    }
+                }
+            }
+        }
+    }
+    if(!any_mtl || !has_condensed)
+        return;
+    if(env->mtl_ladders == NULL)
+        return;
+    PQALGO_STAT_INC(env, mtl_preverify_scan);
+
+    /* Authenticate full signed ladders against the trusted DNSKEY set. */
+    for(i = 0; i < rep->rrset_count; i++) {
+        struct ub_packed_rrset_key* rk = rep->rrsets[i];
+        struct packed_rrset_data* d;
+        if(rk == NULL || (d = (struct packed_rrset_data*)rk->entry.data) == NULL)
+            continue;
+        for(j = d->count; j < d->count + d->rrsig_count; j++) {
+            uint8_t* rd = d->rr_data[j];
+            size_t len = d->rr_len[j];
+            uint8_t algo;
+            size_t dname_len, siglen;
+            uint8_t* sig;
+            uint16_t hash_size, keytag;
+            uint32_t expected_inner_len;
+            struct domain_name signer_name;
+            size_t k;
+            if(len < 20 || rd == NULL)
+                continue;
+            algo = rd[4];
+            if(!pqalgo_is_mtl_mode_algorithm(algo))
+                continue;
+            dname_len = dname_valid(rd + 20, len - 20);
+            if(dname_len == 0 || 20 + dname_len >= len)
+                continue;
+            if(query_dname_compare(rd + 20, key_entry->name) != 0)
+                continue;
+            sig = rd + 20 + dname_len;
+            siglen = len - 20 - dname_len;
+            hash_size = pqalgo_get_mtl_sec_param(algo);
+            if(hash_size == 0)
+                continue;
+            expected_inner_len = pqalgo_mtl_expected_inner_len(algo);
+            if(pqalgo_mtl_signature_kind(sig, siglen, hash_size,
+                    expected_inner_len) != 1)
+                continue;
+            if(!overflow_sids) {
+                size_t k;
+                int sid_match = 0;
+                size_t sid_len = 2 * (size_t)hash_size;
+                for(k = 0; k < nsids; k++) {
+                    if(condensed_sids[k].len == sid_len &&
+                       memcmp(condensed_sids[k].id, sig + 2, sid_len) == 0) {
+                        sid_match = 1;
+                        break;
+                    }
+                }
+                if(!sid_match)
+                    continue;
+            }
+            if(vq != NULL &&
+               vq->num_validation_attempts++ >
+               env->cfg->val_validation_attempts)
+                break;
+            attempted++;
+            if(attempted > 16)
+                break;
+            if(!pqalgo_dname_from_wire(rd + 20, len - 20, &signer_name))
+                continue;
+            keytag = (uint16_t)(((uint16_t)rd[18] << 8) | rd[19]);
+            for(k = 0; k < dnskey->count; k++) {
+                uint8_t* krd = dnskey->rr_data[k];
+                size_t klen = dnskey->rr_len[k];
+                uint16_t kt;
+                if(klen < 6 || krd == NULL || krd[4] != LDNS_DNSSEC_KEYPROTO ||
+                   krd[5] != algo)
+                    continue;
+                kt = pqalgo_dnskey_keytag(krd + 2, klen - 2);
+                if(kt != keytag)
+                    continue;
+                if(pqalgo_verify_rrsig_mtl_ladder(sig, siglen, krd + 6,
+                        klen - 6, algo, env, &signer_name) == LDNS_STATUS_OK) {
+                    PQALGO_STAT_INC(env, mtl_preverify_carriers);
+                    break;
+                }
+            }
+        }
+    }
+#else
+    (void)env; (void)rep; (void)key_entry; (void)region; (void)vq;
+#endif
 }

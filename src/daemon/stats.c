@@ -286,6 +286,17 @@ server_stats_compile(struct worker* worker, struct ub_stats_info* s, int reset)
 		s->svr.val_ops_algo[i] += (long long)worker->env.mesh->val_ops_algo[i];
 		s->svr.val_time_algo_nanosec[i] += worker->env.mesh->val_time_algo_nanosec[i];
 	}
+	s->svr.mtl_ladder_full += (long long)worker->env.mesh->mtl_ladder_full;
+	s->svr.mtl_ladder_cached += (long long)worker->env.mesh->mtl_ladder_cached;
+	s->svr.mtl_ladder_inner += (long long)worker->env.mesh->mtl_ladder_inner;
+	s->svr.mtl_ladder_inner_fail += (long long)worker->env.mesh->mtl_ladder_inner_fail;
+	s->svr.mtl_condensed_verify += (long long)worker->env.mesh->mtl_condensed_verify;
+	s->svr.mtl_condensed_candidates += (long long)worker->env.mesh->mtl_condensed_candidates;
+	s->svr.mtl_condensed_fail += (long long)worker->env.mesh->mtl_condensed_fail;
+	s->svr.mtl_proof_verify += (long long)worker->env.mesh->mtl_proof_verify;
+	s->svr.mtl_preverify_scan += (long long)worker->env.mesh->mtl_preverify_scan;
+	s->svr.mtl_preverify_carriers += (long long)worker->env.mesh->mtl_preverify_carriers;
+	s->svr.mtl_parse_reject += (long long)worker->env.mesh->mtl_parse_reject;
 
 	s->svr.ans_rcode_nodata += (long long)worker->env.mesh->ans_nodata;
 	s->svr.ans_expired += (long long)worker->env.mesh->ans_expired;
@@ -557,6 +568,17 @@ void server_stats_add(struct ub_stats_info* total, struct ub_stats_info* a)
 			total->svr.val_ops_algo[i] += a->svr.val_ops_algo[i];
 			total->svr.val_time_algo_nanosec[i] += a->svr.val_time_algo_nanosec[i];
 		}
+		total->svr.mtl_ladder_full += a->svr.mtl_ladder_full;
+		total->svr.mtl_ladder_cached += a->svr.mtl_ladder_cached;
+		total->svr.mtl_ladder_inner += a->svr.mtl_ladder_inner;
+		total->svr.mtl_ladder_inner_fail += a->svr.mtl_ladder_inner_fail;
+		total->svr.mtl_condensed_verify += a->svr.mtl_condensed_verify;
+		total->svr.mtl_condensed_candidates += a->svr.mtl_condensed_candidates;
+		total->svr.mtl_condensed_fail += a->svr.mtl_condensed_fail;
+		total->svr.mtl_proof_verify += a->svr.mtl_proof_verify;
+		total->svr.mtl_preverify_scan += a->svr.mtl_preverify_scan;
+		total->svr.mtl_preverify_carriers += a->svr.mtl_preverify_carriers;
+		total->svr.mtl_parse_reject += a->svr.mtl_parse_reject;
 		
 		for(i=0; i<NUM_BUCKETS_HIST; i++)
 			total->svr.hist[i] += a->svr.hist[i];

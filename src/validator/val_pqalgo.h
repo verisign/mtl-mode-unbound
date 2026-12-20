@@ -88,4 +88,16 @@ uint8_t pqalgo_verify_rrsig_mtl_ladder(unsigned char *sig, size_t siglen,
 uint8_t pqalgo_verify_mtl_full_signature(unsigned char *sig, size_t siglen, uint8_t algo_id);
 struct domain_name * pqalgo_get_rrsig_signers_name(sldns_buffer *rrset);
 
+struct reply_info;
+struct key_entry_key;
+struct regional;
+/**
+ * Pre-authenticate full MTL signed ladders in a response message before RRset
+ * validation, adding query-local copies for order-independent condensed use.
+ */
+struct val_qstate;
+void pqalgo_mtl_preverify_message(struct module_env* env,
+	struct reply_info* rep, struct key_entry_key* key_entry,
+	struct regional* region, struct val_qstate* vq);
+
 #endif /* VALIDATOR_VAL_PQALGO_H */

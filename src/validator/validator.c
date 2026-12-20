@@ -715,7 +715,7 @@ prime_trust_anchor(struct module_qstate* qstate, struct val_qstate* vq,
  * 	fail to verify. The message is then set to bogus.
  */
 static int
-validate_msg_signatures(struct module_qstate* qstate, struct val_qstate* vq,
+validate_msg_signatures_impl(struct module_qstate* qstate, struct val_qstate* vq,
 	struct module_env* env, struct val_env* ve,
 	struct reply_info* chase_reply, struct key_entry_key* key_entry,
 	int* suspend, int id)
@@ -734,6 +734,12 @@ validate_msg_signatures(struct module_qstate* qstate, struct val_qstate* vq,
 		vq->msg_signatures_state = 0;
 		have_state = 1;
 	}
+
+	/* Authenticate full MTL ladders in the message before RRset validation
+	 * so condensed signatures are order-independent and independent of
+	 * global ladder cache eviction. */
+	pqalgo_mtl_preverify_message(env, chase_reply, key_entry,
+		qstate->region, vq);
 
 	/* validate the ANSWER section */
 	for(i=0; i<chase_reply->an_numrrsets; i++) {
@@ -903,6 +909,24 @@ validate_msg_signatures(struct module_qstate* qstate, struct val_qstate* vq,
 	}
 
 	return 1;
+}
+
+static int
+validate_msg_signatures(struct module_qstate* qstate, struct val_qstate* vq,
+	struct module_env* env, struct val_env* ve,
+	struct reply_info* chase_reply, struct key_entry_key* key_entry,
+	int* suspend, int id)
+{
+	struct mtl_ladder_list local_ladders;
+	int result;
+	local_ladders.head = NULL;
+	env->mtl_ladders = &local_ladders;
+	env->mtl_ladder_region = qstate->region;
+	result = validate_msg_signatures_impl(qstate, vq, env, ve,
+		chase_reply, key_entry, suspend, id);
+	env->mtl_ladders = NULL;
+	env->mtl_ladder_region = NULL;
+	return result;
 }
 
 void

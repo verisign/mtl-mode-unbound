@@ -1301,6 +1301,50 @@ print_ext(RES* ssl, struct ub_stats_info* s, int inhibit_zero)
 		}			
 	}
 
+	if(!inhibit_zero || s->svr.mtl_ladder_full) {
+		if(!ssl_printf(ssl, "mtl.ladder.full"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_ladder_full)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_ladder_cached) {
+		if(!ssl_printf(ssl, "mtl.ladder.cached"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_ladder_cached)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_ladder_inner) {
+		if(!ssl_printf(ssl, "mtl.ladder.inner"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_ladder_inner)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_ladder_inner_fail) {
+		if(!ssl_printf(ssl, "mtl.ladder.inner_fail"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_ladder_inner_fail)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_condensed_verify) {
+		if(!ssl_printf(ssl, "mtl.condensed.verify"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_condensed_verify)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_condensed_candidates) {
+		if(!ssl_printf(ssl, "mtl.condensed.candidates"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_condensed_candidates)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_condensed_fail) {
+		if(!ssl_printf(ssl, "mtl.condensed.fail"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_condensed_fail)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_proof_verify) {
+		if(!ssl_printf(ssl, "mtl.proof.verify"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_proof_verify)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_preverify_scan) {
+		if(!ssl_printf(ssl, "mtl.preverify.scan"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_preverify_scan)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_preverify_carriers) {
+		if(!ssl_printf(ssl, "mtl.preverify.carriers"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_preverify_carriers)) return 0;
+	}
+	if(!inhibit_zero || s->svr.mtl_parse_reject) {
+		if(!ssl_printf(ssl, "mtl.parse.reject"SQ"%lu\n",
+			(unsigned long)s->svr.mtl_parse_reject)) return 0;
+	}
 	if(!ssl_printf(ssl, "num.query.aggressive.NOERROR"SQ"%lu\n",
 		(unsigned long)s->svr.num_neg_cache_noerror)) return 0;
 	if(!ssl_printf(ssl, "num.query.aggressive.NXDOMAIN"SQ"%lu\n",
